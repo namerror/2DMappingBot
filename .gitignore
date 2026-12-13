@@ -43,3 +43,5 @@ fp-info-cache
 .pio/
 .venv/
 __pycache__/
+
+2wd_robot/2wd_robot_segmented.FCStd
