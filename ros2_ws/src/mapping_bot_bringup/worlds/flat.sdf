@@ -8,6 +8,9 @@
     <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
     <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
     <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
     <gui>
       <plugin filename="MinimalScene" name="3D View">
         <gz-gui><property type="bool" key="showTitleBar">false</property></gz-gui>
@@ -61,6 +64,21 @@
         <visual name="ground_visual">
           <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
           <material><ambient>0.4 0.42 0.44 1</ambient><diffuse>0.6 0.62 0.64 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="camera_targets">
+      <static>true</static>
+      <link name="targets">
+        <visual name="blue_box">
+          <pose>1.0 -0.18 0.12 0 0 0</pose>
+          <geometry><box><size>0.16 0.16 0.24</size></box></geometry>
+          <material><ambient>0.04 0.25 0.65 1</ambient><diffuse>0.04 0.25 0.65 1</diffuse></material>
+        </visual>
+        <visual name="orange_box">
+          <pose>1.0 0.43 0.18 0 0 0</pose>
+          <geometry><box><size>0.16 0.16 0.36</size></box></geometry>
+          <material><ambient>0.85 0.28 0.04 1</ambient><diffuse>0.85 0.28 0.04 1</diffuse></material>
         </visual>
       </link>
     </model>

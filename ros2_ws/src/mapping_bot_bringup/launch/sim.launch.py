@@ -38,7 +38,7 @@ def generate_launch_description():
         package='controller_manager',
         executable='spawner',
         arguments=[
-            'joint_state_broadcaster', 'diff_drive_controller',
+            'joint_state_broadcaster', 'diff_drive_controller', 'camera_position_controller',
             '--controller-manager-timeout', '30', '--switch-timeout', '10',
         ],
         output='screen',
@@ -74,7 +74,11 @@ def generate_launch_description():
         Node(
             package='ros_gz_bridge',
             executable='parameter_bridge',
-            arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'],
+            arguments=[
+                '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
+                '/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
+                '/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo',
+            ],
             output='screen',
         ),
         Node(

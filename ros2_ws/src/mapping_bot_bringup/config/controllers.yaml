@@ -6,6 +6,8 @@ controller_manager:
       type: joint_state_broadcaster/JointStateBroadcaster
     diff_drive_controller:
       type: diff_drive_controller/DiffDriveController
+    camera_position_controller:
+      type: position_controllers/JointGroupPositionController
 
 diff_drive_controller:
   ros__parameters:
@@ -21,3 +23,7 @@ diff_drive_controller:
     odom_frame_id: odom
     base_frame_id: base_link
     enable_odom_tf: true
+
+camera_position_controller:
+  ros__parameters:
+    joints: [camera_yaw_joint, camera_pitch_joint]

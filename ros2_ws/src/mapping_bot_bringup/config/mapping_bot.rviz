@@ -20,6 +20,13 @@ Visualization Manager:
     - Class: rviz_default_plugins/TF
       Name: TF
       Enabled: false
+    - Class: rviz_default_plugins/Image
+      Name: XIAO Sense Camera
+      Enabled: true
+      Topic:
+        Value: /camera/image_raw
+        Reliability Policy: Best Effort
+      Transport Hint: raw
   Global Options:
     Fixed Frame: odom
     Frame Rate: 30

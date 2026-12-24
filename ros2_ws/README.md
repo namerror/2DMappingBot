@@ -12,7 +12,7 @@ source install/setup.bash
 ros2 launch mapping_bot_bringup sim.launch.py
 ```
 
-If dependencies are missing, run `rosdep install --from-paths src --ignore-src -r -y --rosdistro jazzy` from the workspace before building. Pass `gui:=false rviz:=false` to run headless.
+If dependencies are missing, run `rosdep install --from-paths src --ignore-src -r -y --rosdistro jazzy` from the workspace before building. Pass `gui:=false rviz:=false` to disable both windows. On a machine without a display, prefix the launch command with `xvfb-run -a` so Gazebo can still render the camera.
 
 In another terminal, source Jazzy and `ros2_ws/install/setup.bash`, then run stamped teleop with simulation time.
 
@@ -31,11 +31,29 @@ ros2 topic echo /odom --once
 ros2 run tf2_ros tf2_echo odom camera_optical_frame
 ```
 
-The two controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel`, computes `/odom` from simulated wheel positions, and publishes `odom → base_link`. Gazebo provides the simulation clock. RViz uses the wheel odometry frame. Gazebo's world pose can differ from wheel odometry due to contact and slip, especially during pivots.
+The three controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel`, computes `/odom` from simulated wheel positions, and publishes `odom → base_link`. Gazebo provides the simulation clock. RViz uses the wheel odometry frame. Gazebo's world pose can differ from wheel odometry due to contact and slip, especially during pivots.
+
+## View and aim the camera in simulation
+
+RViz opens the **XIAO Sense Camera** panel with the live Gazebo feed from the lens on the pitch stage. The flat world has two visual targets to make changes in aim visible without adding collisions. The simulation of the Seeed XIAO ESP32-S3 Sense uses 640 × 480 RGB at 15 Hz of simulation time and an estimated 65° horizontal field of view. [Seeed camera documentation](https://wiki.seeedstudio.com/xiao_esp32s3_camera_usage/)
+
+The ROS bridge publishes frames on `/camera/image_raw` and simulated pinhole intrinsics on `/camera/camera_info`, both in `camera_optical_frame`.
+
+Once `camera_position_controller` is active, send `[yaw, pitch]` in radians from a second terminal with the workspace sourced. Positive yaw looks left and positive pitch looks down. The simulated limits are ±π/2 for yaw and ±π/4 for pitch.
+
+```bash
+# Look left and down.
+ros2 topic pub --once /camera_position_controller/commands std_msgs/msg/Float64MultiArray \
+  '{data: [0.45, 0.15]}'
+
+# Return to center.
+ros2 topic pub --once /camera_position_controller/commands std_msgs/msg/Float64MultiArray \
+  '{data: [0.0, 0.0]}'
+```
 
 ## Revise the model
 
-The Xacro uses link-local visual meshes and joint origins from the [simulation FreeCAD assembly](../2wd_robot/2wd_robot_simulation.FCStd). The exporter converts millimetres to metres, maps CAD −Y to ROS forward and CAD +X to ROS left, and places `base_link` at the drive axle midpoint. The rear caster follows the CAD offsets, so the chassis settles at a small pitch angle in Gazebo. The URDF uses simple collision geometry and estimated masses and inertias. The camera yaw and pitch joints are present and held at neutral for this milestone.
+The Xacro uses link-local visual meshes and joint origins from the [simulation FreeCAD assembly](../2wd_robot/2wd_robot_simulation.FCStd). The exporter converts millimetres to metres, maps CAD −Y to ROS forward and CAD +X to ROS left, and places `base_link` at the drive axle midpoint. The rear caster follows the CAD offsets, so the chassis settles at a small pitch angle in Gazebo. The URDF uses simple collision geometry and estimated masses and inertias.
 
 After editing the CAD, regenerate the assets with FreeCAD's Python interpreter. For the Linux AppImage, run the following from the repository root with `FREECAD_APP_DIR` pointing to its mounted or extracted directory.
 
