@@ -1,0 +1,68 @@
+# Mapping Bot on ROS 2 Jazzy
+
+## Build and drive in simulation
+
+From the repository root, use a terminal outside the legacy Python virtual environment. Jazzy uses Ubuntu's system Python.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+cd ros2_ws
+colcon build --symlink-install --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3
+source install/setup.bash
+ros2 launch mapping_bot_bringup sim.launch.py
+```
+
+If dependencies are missing, run `rosdep install --from-paths src --ignore-src -r -y --rosdistro jazzy` from the workspace before building. Pass `gui:=false rviz:=false` to run headless.
+
+In another terminal, source Jazzy and `ros2_ws/install/setup.bash`, then run stamped teleop with simulation time.
+
+```bash
+ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args \
+  -p stamped:=true -p frame_id:=base_link -p use_sim_time:=true \
+  -p speed:=0.12 -p turn:=0.7
+```
+
+Use `i` to drive forward, `,` to reverse, `j` and `l` to pivot, `u` or `o` for arcs, and `k` to stop. Hold keys to repeat commands. The controller stops after 0.5 seconds of simulation time without a fresh stamped command.
+
+```bash
+ros2 control list_controllers
+ros2 topic echo /joint_states --once
+ros2 topic echo /odom --once
+ros2 run tf2_ros tf2_echo odom camera_optical_frame
+```
+
+The two controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel`, computes `/odom` from simulated wheel positions, and publishes `odom → base_link`. Gazebo provides the simulation clock. RViz uses the wheel odometry frame. Gazebo's world pose can differ from wheel odometry due to contact and slip, especially during pivots.
+
+## Revise the model
+
+The Xacro uses link-local visual meshes and joint origins from the [simulation FreeCAD assembly](../2wd_robot/2wd_robot_simulation.FCStd). The exporter converts millimetres to metres, maps CAD −Y to ROS forward and CAD +X to ROS left, and places `base_link` at the drive axle midpoint. The rear caster follows the CAD offsets, so the chassis settles at a small pitch angle in Gazebo. The URDF uses simple collision geometry and estimated masses and inertias. The camera yaw and pitch joints are present and held at neutral for this milestone.
+
+After editing the CAD, regenerate the assets with FreeCAD's Python interpreter. For the Linux AppImage, run the following from the repository root with `FREECAD_APP_DIR` pointing to its mounted or extracted directory.
+
+```bash
+PYTHONPATH="$FREECAD_APP_DIR/usr/lib" "$FREECAD_APP_DIR/AppRun" python \
+  ros2_ws/src/mapping_bot_description/tools/export_freecad.py
+```
+
+If the drive-wheel geometry changes, copy the generated `wheel_separation` and `wheel_radius` from `cad_geometry.yaml` into `controllers.yaml`. Recheck any hand-authored collision boxes against the new geometry. Rebuild and validate the installed description.
+
+```bash
+xacro "$(ros2 pkg prefix --share mapping_bot_description)/urdf/mapping_bot.urdf.xacro" \
+  > /tmp/mapping_bot.urdf
+check_urdf /tmp/mapping_bot.urdf
+```
+
+## Bench-test the existing ESP32 over USB
+
+End the simulation session or use a separate `ROS_DOMAIN_ID` for hardware. Close other serial clients and lift the drive wheels before issuing commands. Start the adapter with the actual device path and an explicit PWM percentage. Use a low bench-tested value for your motors. The adapter waits for the ESP32's IMU calibration before accepting commands.
+
+```bash
+ros2 run mapping_bot_hardware serial_drive --ros-args \
+  -p port:=/dev/ttyUSB0 -p pwm_percent:=20
+```
+
+Use the same teleop command as above with `use_sim_time:=false`. The bridge uses the sign of the requested linear or angular speed to select forward, reverse, or a pivot at the configured PWM. It sends a stop for mixed linear and angular commands, zero commands, or when commands expire after 0.25 seconds. The ESP32 retains its 150 ms timed drive commands if the USB link drops.
+
+Verify all four directions, then stop transmitting commands and verify that the wheels stop. Repeat with USB disconnected while the wheels are lifted. Read `/ultrasonic/range_m` for received, filtered distance values in metres. The encoderless USB adapter does not publish odometry.
+
+The original Python app and PlatformIO firmware remain available for hardware comparison. An encoder upgrade will require independent wheel velocity targets and measured wheel states over serial before a hardware `ros2_control` interface can share the simulation's drive controller.

@@ -47,6 +47,7 @@ class RobotTelemetry:
     imu_samples: list[ImuTelemetry] = field(default_factory=list)
     last_imu_status: str | None = None
     last_calibration: CalibrationStatus | None = None
+    distance_timestamp_ms: int | None = None
 
 
 class RobotConnectionError(Exception):
@@ -58,23 +59,38 @@ class RobotCalibrationError(Exception):
 
 
 class RobotController:
-    def __init__(self, serial_config: SerialConfig, control_config: ControlConfig) -> None:
+    def __init__(
+        self,
+        serial_config: SerialConfig,
+        control_config: ControlConfig,
+        *,
+        exclusive: bool | None = None,
+        write_timeout: float | None = None,
+    ) -> None:
         self.serial_config = serial_config
         self.control_config = control_config
         self.telemetry = RobotTelemetry()
         self._last_sent_command = ""
         self._last_send_time = 0.0
+        self._partial_line = b""
+        self._discard_partial_line = False
         if not hasattr(serial, "Serial"):
             raise RobotConnectionError(
                 "The installed 'serial' module is not pyserial. "
                 "Run 'pip uninstall serial' and keep 'pyserial' installed."
             )
 
+        serial_options = {}
+        if exclusive is not None:
+            serial_options["exclusive"] = exclusive
+        if write_timeout is not None:
+            serial_options["write_timeout"] = write_timeout
         try:
             self._serial = serial.Serial(
                 serial_config.port,
                 serial_config.baud_rate,
                 timeout=serial_config.timeout_seconds,
+                **serial_options,
             )
         except serial.SerialException as exc:
             raise RobotConnectionError(str(exc)) from exc
@@ -85,8 +101,10 @@ class RobotController:
 
     def close(self) -> None:
         if self._serial.is_open:
-            self.stop()
-            self._serial.close()
+            try:
+                self.stop()
+            finally:
+                self._serial.close()
 
     def set_speed(self, pwm_percent: int) -> None:
         pwm = max(0, min(100, int(pwm_percent)))
@@ -126,6 +144,11 @@ class RobotController:
             self.poll_telemetry()
             time.sleep(0.05)
         self._write("I1" if required else "I0")
+
+    def request_imu_calibration(self) -> None:
+        self.stop()
+        self.telemetry.last_calibration = None
+        self._write("C")
 
     def calibrate_imu(
         self,
@@ -173,6 +196,19 @@ class RobotController:
                 continue
             self._handle_serial_line(line)
 
+    def poll_available_telemetry(self) -> None:
+        """Read a bounded batch from a nonblocking serial port and retain incomplete lines."""
+        chunk = self._serial.read(min(self._serial.in_waiting, 4096))
+        lines = (self._partial_line + chunk).split(b"\n")
+        self._partial_line = lines.pop()
+        for line in lines:
+            if not self._discard_partial_line and len(line) <= 256:
+                self._handle_serial_line(line.decode("utf-8", errors="replace").strip())
+            self._discard_partial_line = False
+        if len(self._partial_line) > 256:
+            self._partial_line = b""
+            self._discard_partial_line = True
+
     def _handle_serial_line(self, line: str) -> None:
         self.telemetry.last_raw_line = line
         try:
@@ -199,7 +235,6 @@ class RobotController:
             self._handle_status_record(timestamp_ms, values)
 
     def _handle_distance_record(self, timestamp_ms: int, values: list[str]) -> None:
-        del timestamp_ms
         if len(values) != 1:
             return
 
@@ -207,6 +242,7 @@ class RobotController:
             self.telemetry.distance_cm = float(values[0])
         except ValueError:
             return
+        self.telemetry.distance_timestamp_ms = timestamp_ms
 
     def _handle_imu_record(self, timestamp_ms: int, values: list[str]) -> None:
         if len(values) != 7:

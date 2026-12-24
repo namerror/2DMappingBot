@@ -1,0 +1,138 @@
+<?xml version="1.0"?>
+<robot name="mapping_bot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="sim" default="false"/>
+  <xacro:arg name="controllers_file" default=""/>
+  <xacro:property name="cad" value="${xacro.load_yaml('cad_geometry.yaml')}"/>
+
+  <material name="deck"><color rgba="0.24 0.33 0.44 1"/></material>
+  <material name="rubber"><color rgba="0.10 0.11 0.13 1"/></material>
+  <material name="mount"><color rgba="0.86 0.53 0.16 1"/></material>
+
+  <xacro:macro name="mesh" params="name color">
+    <visual>
+      <geometry><mesh filename="package://mapping_bot_description/meshes/${name}.stl"/></geometry>
+      <material name="${color}"/>
+    </visual>
+  </xacro:macro>
+
+  <xacro:macro name="box_body" params="mass x y z xyz">
+    <collision>
+      <origin xyz="${xyz}"/>
+      <geometry><box size="${x} ${y} ${z}"/></geometry>
+    </collision>
+    <inertial>
+      <origin xyz="${xyz}"/>
+      <mass value="${mass}"/>
+      <inertia ixx="${mass * (y*y + z*z) / 12}" iyy="${mass * (x*x + z*z) / 12}"
+               izz="${mass * (x*x + y*y) / 12}" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+  </xacro:macro>
+
+  <xacro:macro name="wheel" params="name parent radius width mass">
+    <link name="${name}_link">
+      <xacro:mesh name="${name}" color="rubber"/>
+      <collision>
+        <origin rpy="${pi / 2} 0 0"/>
+        <geometry><cylinder radius="${radius}" length="${width}"/></geometry>
+      </collision>
+      <inertial>
+        <mass value="${mass}"/>
+        <inertia ixx="${mass * (3*radius*radius + width*width) / 12}"
+                 iyy="${mass * radius*radius / 2}"
+                 izz="${mass * (3*radius*radius + width*width) / 12}" ixy="0" ixz="0" iyz="0"/>
+      </inertial>
+    </link>
+    <xacro:axis_joint name="${name}" parent="${parent}" axis="0 1 0"/>
+    <xacro:if value="$(arg sim)">
+      <gazebo reference="${name}_link">
+        <mu1>1.0</mu1>
+        <mu2>1.0</mu2>
+      </gazebo>
+    </xacro:if>
+  </xacro:macro>
+
+  <xacro:macro name="axis_joint" params="name parent axis limit:=0">
+    <joint name="${name}_joint" type="${'revolute' if limit else 'continuous'}">
+      <parent link="${parent}"/>
+      <child link="${name}_link"/>
+      <origin xyz="${' '.join(str(n) for n in cad.joints[name])}"/>
+      <axis xyz="${axis}"/>
+      <xacro:if value="${limit}">
+        <limit lower="${-limit}" upper="${limit}" effort="0.15" velocity="2.0"/>
+      </xacro:if>
+      <dynamics damping="0.001"/>
+    </joint>
+  </xacro:macro>
+
+  <link name="base_link">
+    <xacro:mesh name="chassis" color="deck"/>
+    <xacro:mesh name="camera_base" color="mount"/>
+    <xacro:box_body mass="0.60" x="0.201" y="0.096" z="0.017" xyz="-0.019 0 0.005"/>
+  </link>
+  <xacro:wheel name="left_wheel" parent="base_link" radius="${cad.wheel_radius}"
+               width="${cad.wheel_width}" mass="0.050"/>
+  <xacro:wheel name="right_wheel" parent="base_link" radius="${cad.wheel_radius}"
+               width="${cad.wheel_width}" mass="0.050"/>
+
+  <link name="caster_swivel_link">
+    <xacro:mesh name="caster_fork" color="deck"/>
+    <xacro:box_body mass="0.030" x="0.032" y="0.018" z="0.015" xyz="-0.006 0 -0.009"/>
+  </link>
+  <xacro:axis_joint name="caster_swivel" parent="base_link" axis="0 0 1"/>
+  <xacro:wheel name="caster_wheel" parent="caster_swivel_link" radius="${cad.caster_radius}"
+               width="${cad.caster_width}" mass="0.015"/>
+
+  <link name="camera_yaw_link">
+    <xacro:mesh name="camera_yaw" color="mount"/>
+    <xacro:box_body mass="0.026" x="0.037" y="0.025" z="0.028" xyz="0.004 0 0.011"/>
+  </link>
+  <xacro:axis_joint name="camera_yaw" parent="base_link" axis="0 0 1" limit="${pi / 2}"/>
+  <link name="camera_pitch_link">
+    <xacro:mesh name="camera_pitch" color="mount"/>
+    <xacro:box_body mass="0.016" x="0.016" y="0.034" z="0.024" xyz="0 0.018 0"/>
+  </link>
+  <xacro:axis_joint name="camera_pitch" parent="camera_yaw_link" axis="0 1 0" limit="${pi / 4}"/>
+
+  <link name="camera_link"/>
+  <joint name="camera_joint" type="fixed">
+    <parent link="camera_pitch_link"/>
+    <child link="camera_link"/>
+    <origin xyz="${' '.join(str(n) for n in cad.joints.camera)}"/>
+  </joint>
+  <link name="camera_optical_frame"/>
+  <joint name="camera_optical_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_optical_frame"/>
+    <origin rpy="${-pi / 2} 0 ${-pi / 2}"/>
+  </joint>
+
+  <xacro:macro name="sim_joint" params="name command:=''">
+    <joint name="${name}_joint">
+      <xacro:if value="${command != ''}"><command_interface name="${command}"/></xacro:if>
+      <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
+      <state_interface name="velocity"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:if value="$(arg sim)">
+    <ros2_control name="MappingBotSim" type="system">
+      <hardware><plugin>gz_ros2_control/GazeboSimSystem</plugin></hardware>
+      <xacro:sim_joint name="left_wheel" command="velocity"/>
+      <xacro:sim_joint name="right_wheel" command="velocity"/>
+      <xacro:sim_joint name="caster_swivel"/>
+      <xacro:sim_joint name="caster_wheel"/>
+      <xacro:sim_joint name="camera_yaw" command="position"/>
+      <xacro:sim_joint name="camera_pitch" command="position"/>
+    </ros2_control>
+    <gazebo>
+      <plugin filename="libgz_ros2_control-system.so" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+        <parameters>$(arg controllers_file)</parameters>
+        <hold_joints>true</hold_joints>
+        <ros>
+          <remapping>/diff_drive_controller/cmd_vel:=/cmd_vel</remapping>
+          <remapping>/diff_drive_controller/odom:=/odom</remapping>
+        </ros>
+      </plugin>
+    </gazebo>
+  </xacro:if>
+</robot>

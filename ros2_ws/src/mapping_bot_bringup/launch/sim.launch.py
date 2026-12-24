@@ -1,0 +1,95 @@
+import shlex
+from pathlib import Path
+
+import xacro
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, Shutdown
+from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch_ros.actions import Node
+
+
+def generate_launch_description():
+    bringup = Path(get_package_share_directory('mapping_bot_bringup'))
+    description = Path(get_package_share_directory('mapping_bot_description'))
+    gazebo = Path(get_package_share_directory('ros_gz_sim'))
+    model = xacro.process_file(
+        str(description / 'urdf' / 'mapping_bot.urdf.xacro'),
+        mappings={
+            'sim': 'true',
+            'controllers_file': str(bringup / 'config' / 'controllers.yaml'),
+        },
+    ).toxml()
+    clock = {'use_sim_time': True}
+
+    spawn = Node(
+        package='ros_gz_sim',
+        executable='create',
+        arguments=[
+            '-world', 'flat', '-name', 'mapping_bot', '-topic', '/robot_description',
+            '-z', '0.045',
+        ],
+        output='screen',
+    )
+    controllers = Node(
+        package='controller_manager',
+        executable='spawner',
+        arguments=[
+            'joint_state_broadcaster', 'diff_drive_controller',
+            '--controller-manager-timeout', '30', '--switch-timeout', '10',
+        ],
+        output='screen',
+    )
+
+    def after_spawn(event, context):
+        if context.is_shutdown:
+            return []
+        if event.returncode != 0:
+            return [Shutdown(reason='Unable to spawn the robot in Gazebo')]
+        return [controllers]
+
+    def after_controllers(event, context):
+        if event.returncode != 0 and not context.is_shutdown:
+            return [Shutdown(reason='Unable to activate the ROS 2 controllers')]
+        return []
+
+    world = shlex.quote(str(bringup / 'worlds' / 'flat.sdf'))
+    server_only = PythonExpression(["'' if '", LaunchConfiguration('gui'), "' == 'true' else ' -s'"])
+
+    return LaunchDescription([
+        DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        RegisterEventHandler(OnProcessExit(target_action=spawn, on_exit=after_spawn)),
+        RegisterEventHandler(OnProcessExit(target_action=controllers, on_exit=after_controllers)),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(gazebo / 'launch' / 'gz_sim.launch.py')),
+            launch_arguments={
+                'gz_args': ['-r ', world, server_only],
+                'on_exit_shutdown': 'true',
+            }.items(),
+        ),
+        Node(
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'],
+            output='screen',
+        ),
+        Node(
+            package='robot_state_publisher',
+            executable='robot_state_publisher',
+            parameters=[clock, {'robot_description': model}],
+            output='screen',
+        ),
+        spawn,
+        Node(
+            package='rviz2',
+            executable='rviz2',
+            arguments=['-d', str(bringup / 'config' / 'mapping_bot.rviz')],
+            parameters=[clock],
+            condition=IfCondition(LaunchConfiguration('rviz')),
+            output='screen',
+        ),
+    ])

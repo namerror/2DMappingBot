@@ -45,3 +45,9 @@ fp-info-cache
 __pycache__/
 
 2wd_robot/2wd_robot_segmented.FCStd
+
+# ROS 2 colcon outputs
+/ros2_ws/build/
+/ros2_ws/install/
+/ros2_ws/log/
+!/ros2_ws/src/*/package.xml

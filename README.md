@@ -6,7 +6,11 @@ This project is a prototype of a low-cost 2D SLAM (Simultaneous Localization and
 
 <img height="270" src="/assets/robot_front.jpg"/> <img height="270" src="/assets/robot_top.jpg"/> <img height="270" src="/assets/robot_in_action.png"/> <img height="270" src="/assets/demo.gif" />
 
-## Setup Instructions
+## ROS 2 Jazzy and Gazebo
+
+The ROS 2 workspace contains the CAD-derived robot model, Gazebo and RViz bringup, and a USB serial adapter for the original ESP32 firmware. See the [ROS 2 workspace guide](ros2_ws/README.md) for build, driving, and bench-test commands.
+
+## Original Python and PlatformIO workflow
 
 ### Python Environment
 

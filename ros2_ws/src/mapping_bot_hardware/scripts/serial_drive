@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Bridge stamped cardinal drive commands to the existing ESP32 firmware."""
+
+import math
+from pathlib import Path
+import sys
+import time
+
+import rclpy
+from geometry_msgs.msg import TwistStamped
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from std_msgs.msg import Float32
+
+# Colcon can symlink the executable while installing the transport beside that symlink.
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+
+from robot_config import ControlConfig, SerialConfig
+from robot_serial import RobotCalibrationError, RobotConnectionError, RobotController
+
+COMMAND_TIMEOUT = 0.25
+DEADBAND = 1e-4
+
+
+class SerialDrive(Node):
+    def __init__(self):
+        super().__init__('mapping_bot_serial_drive')
+        self.robot = None
+        self.failed = False
+        self.action = None
+        self.expires = 0.0
+        self.moving = False
+        self.ready_at_ns = None
+        self.system_clock = Clock(clock_type=ClockType.SYSTEM_TIME)
+        self.calibration_deadline = None
+        self.last_distance_timestamp = None
+
+    def connect(self):
+        fixed = ParameterDescriptor(read_only=True)
+        port = self.declare_parameter('port', '/dev/ttyUSB0', fixed).value
+        pwm = self.declare_parameter('pwm_percent', 0, fixed).value
+        if not 1 <= pwm <= 100:
+            raise ValueError('Set pwm_percent explicitly to a value between 1 and 100')
+        if self.get_parameter('use_sim_time').value:
+            raise ValueError('The physical serial adapter requires system time')
+        self.control = ControlConfig(default_pwm_percent=pwm)
+        self.robot = RobotController(
+            SerialConfig(port=port, timeout_seconds=0.0), self.control,
+            exclusive=True, write_timeout=0.05,
+        )
+        self.distance = self.create_publisher(Float32, '/ultrasonic/range_m', 5)
+        self.subscription = self.create_subscription(TwistStamped, '/cmd_vel', self.on_command, 1)
+        # Opening USB serial can reset the board. Accept commands after it has booted.
+        self.boot_deadline = time.monotonic() + 2.0
+        self.timer = self.create_timer(0.025, self.update, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def on_command(self, message):
+        if self.ready_at_ns is None:
+            return
+        self.action = None
+        stamp = message.header.stamp
+        stamped_ns = stamp.sec * 10**9 + stamp.nanosec
+        if stamped_ns < self.ready_at_ns:
+            return
+        age = (self.system_clock.now().nanoseconds - stamped_ns) / 1e9
+        if not 0.0 <= age < COMMAND_TIMEOUT:
+            return
+        twist = message.twist
+        linear, angular = twist.linear.x, twist.angular.z
+        other_axes = (twist.linear.y, twist.linear.z, twist.angular.x, twist.angular.y)
+        if not all(math.isfinite(value) for value in (linear, angular, *other_axes)):
+            return
+        if any(abs(value) > DEADBAND for value in other_axes):
+            return
+        translating = abs(linear) > DEADBAND
+        turning = abs(angular) > DEADBAND
+        if translating == turning:
+            return
+        if translating:
+            self.action = 'forward' if linear > 0 else 'backward'
+        else:
+            self.action = 'left' if angular > 0 else 'right'
+        self.expires = time.monotonic() + COMMAND_TIMEOUT - age
+
+    def update(self):
+        try:
+            self.update_serial()
+        except (OSError, RobotCalibrationError) as exc:
+            self.failed = True
+            self.timer.cancel()
+            self.get_logger().error(f'Serial drive stopped: {exc}')
+            rclpy.try_shutdown()
+
+    def update_serial(self):
+        now = time.monotonic()
+        if now < self.boot_deadline:
+            return
+        if self.ready_at_ns is not None:
+            self.update_motion(now)
+        self.robot.poll_available_telemetry()
+        self.robot.drain_imu_samples()
+        self.publish_distance()
+        if self.ready_at_ns is None:
+            self.update_calibration(now)
+
+    def update_calibration(self, now):
+        if self.calibration_deadline is None:
+            self.robot.request_imu_calibration()
+            self.calibration_deadline = now + 10.0
+            self.get_logger().info('Keep the robot still during IMU calibration')
+            return
+
+        status = self.robot.telemetry.last_calibration
+        if status is not None and status.state == 'failed':
+            raise RobotCalibrationError(status.reason or 'IMU calibration failed')
+        if now >= self.calibration_deadline:
+            raise RobotCalibrationError('Timed out waiting for IMU calibration')
+        if status is not None and status.state == 'ok':
+            self.robot.configure_wheel_ramp()
+            self.robot.set_speed(self.control.default_pwm_percent)
+            self.ready_at_ns = self.system_clock.now().nanoseconds
+            self.get_logger().info(f'Listening on /cmd_vel for {self.robot.port}')
+
+    def update_motion(self, now):
+        if self.action is not None and now < self.expires:
+            self.robot.hold_drive(self.action)
+            self.moving = True
+        elif self.moving:
+            self.robot.stop()
+            self.moving = False
+
+    def publish_distance(self):
+        telemetry = self.robot.telemetry
+        if telemetry.distance_timestamp_ms != self.last_distance_timestamp:
+            self.last_distance_timestamp = telemetry.distance_timestamp_ms
+            range_m = telemetry.distance_cm / 100.0
+            if 0.02 <= range_m <= 4.0:
+                self.distance.publish(Float32(data=range_m))
+
+
+def main():
+    rclpy.init()
+    node = SerialDrive()
+    try:
+        node.connect()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except (RobotConnectionError, ValueError) as exc:
+        node.get_logger().error(str(exc))
+        return 1
+    finally:
+        if node.robot is not None:
+            try:
+                node.robot.close()
+            except OSError:
+                pass  # The firmware's timed command expires after a disconnect.
+        node.destroy_node()
+        rclpy.try_shutdown()
+    return int(node.failed)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
