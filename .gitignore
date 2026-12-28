@@ -51,3 +51,4 @@ __pycache__/
 /ros2_ws/install/
 /ros2_ws/log/
 !/ros2_ws/src/*/package.xml
+!/ros2_ws/src/mapping_bot_bringup/wheel_encoders.xml

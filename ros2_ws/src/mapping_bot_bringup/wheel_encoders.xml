@@ -1,0 +1,7 @@
+<library path="mapping_bot_wheel_encoders">
+  <class name="mapping_bot_bringup/WheelEncoders"
+         type="mapping_bot_bringup::WheelEncoders"
+         base_class_type="gz_ros2_control::GazeboSimSystemInterface">
+    <description>Gazebo drive wheel feedback with incremental encoder resolution.</description>
+  </class>
+</library>

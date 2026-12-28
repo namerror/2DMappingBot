@@ -2,6 +2,8 @@
 <robot name="mapping_bot" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:arg name="sim" default="false"/>
   <xacro:arg name="controllers_file" default=""/>
+  <xacro:arg name="left_encoder_counts_per_rev" default="256"/>
+  <xacro:arg name="right_encoder_counts_per_rev" default="256"/>
   <xacro:property name="cad" value="${xacro.load_yaml('cad_geometry.yaml')}"/>
 
   <material name="deck"><color rgba="0.24 0.33 0.44 1"/></material>
@@ -106,9 +108,12 @@
     <origin rpy="${-pi / 2} 0 ${-pi / 2}"/>
   </joint>
 
-  <xacro:macro name="sim_joint" params="name command:=''">
+  <xacro:macro name="sim_joint" params="name command:='' encoder_counts_per_rev:=''">
     <joint name="${name}_joint">
       <xacro:if value="${command != ''}"><command_interface name="${command}"/></xacro:if>
+      <xacro:if value="${encoder_counts_per_rev != ''}">
+        <param name="encoder_counts_per_rev">${encoder_counts_per_rev}</param>
+      </xacro:if>
       <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
       <state_interface name="velocity"/>
     </joint>
@@ -138,9 +143,11 @@
       </sensor>
     </gazebo>
     <ros2_control name="MappingBotSim" type="system">
-      <hardware><plugin>gz_ros2_control/GazeboSimSystem</plugin></hardware>
-      <xacro:sim_joint name="left_wheel" command="velocity"/>
-      <xacro:sim_joint name="right_wheel" command="velocity"/>
+      <hardware><plugin>mapping_bot_bringup/WheelEncoders</plugin></hardware>
+      <xacro:sim_joint name="left_wheel" command="velocity"
+                       encoder_counts_per_rev="$(arg left_encoder_counts_per_rev)"/>
+      <xacro:sim_joint name="right_wheel" command="velocity"
+                       encoder_counts_per_rev="$(arg right_encoder_counts_per_rev)"/>
       <xacro:sim_joint name="caster_swivel"/>
       <xacro:sim_joint name="caster_wheel"/>
       <xacro:sim_joint name="camera_yaw" command="position"/>

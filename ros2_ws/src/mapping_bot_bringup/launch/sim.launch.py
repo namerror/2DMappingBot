@@ -4,7 +4,9 @@ from pathlib import Path
 import xacro
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, Shutdown
+from launch.actions import (
+    DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler, Shutdown,
+)
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -13,6 +15,22 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument(
+            'left_encoder_counts_per_rev', default_value='256',
+            description='Decoded counts per left wheel revolution. Use 0 for ideal feedback.',
+        ),
+        DeclareLaunchArgument(
+            'right_encoder_counts_per_rev', default_value='256',
+            description='Decoded counts per right wheel revolution. Use 0 for ideal feedback.',
+        ),
+        OpaqueFunction(function=launch_simulation),
+    ])
+
+
+def launch_simulation(context):
     bringup = Path(get_package_share_directory('mapping_bot_bringup'))
     description = Path(get_package_share_directory('mapping_bot_description'))
     gazebo = Path(get_package_share_directory('ros_gz_sim'))
@@ -21,6 +39,8 @@ def generate_launch_description():
         mappings={
             'sim': 'true',
             'controllers_file': str(bringup / 'config' / 'controllers.yaml'),
+            'left_encoder_counts_per_rev': LaunchConfiguration('left_encoder_counts_per_rev').perform(context),
+            'right_encoder_counts_per_rev': LaunchConfiguration('right_encoder_counts_per_rev').perform(context),
         },
     ).toxml()
     clock = {'use_sim_time': True}
@@ -59,9 +79,7 @@ def generate_launch_description():
     world = shlex.quote(str(bringup / 'worlds' / 'flat.sdf'))
     server_only = PythonExpression(["'' if '", LaunchConfiguration('gui'), "' == 'true' else ' -s'"])
 
-    return LaunchDescription([
-        DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
-        DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+    return [
         RegisterEventHandler(OnProcessExit(target_action=spawn, on_exit=after_spawn)),
         RegisterEventHandler(OnProcessExit(target_action=controllers, on_exit=after_controllers)),
         IncludeLaunchDescription(
@@ -96,4 +114,4 @@ def generate_launch_description():
             condition=IfCondition(LaunchConfiguration('rviz')),
             output='screen',
         ),
-    ])
+    ]

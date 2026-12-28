@@ -31,7 +31,17 @@ ros2 topic echo /odom --once
 ros2 run tf2_ros tf2_echo odom camera_optical_frame
 ```
 
-The three controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel`, computes `/odom` from simulated wheel positions, and publishes `odom → base_link`. Gazebo provides the simulation clock. RViz uses the wheel odometry frame. Gazebo's world pose can differ from wheel odometry due to contact and slip, especially during pivots.
+The three controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel`, computes `/odom` from simulated wheel encoder positions, and publishes `odom → base_link`. Gazebo provides the simulation clock. RViz uses the wheel odometry frame. Gazebo's world pose can differ from wheel odometry due to contact and slip, especially during pivots.
+
+## Simulated wheel encoders
+
+Both drive wheels default to **256 decoded counts per wheel revolution**, about 0.85 mm of travel per count at the CAD wheel radius. Treat 256 as provisional until the hardware counts are measured. At each controller update, the simulator rounds each accumulated wheel angle to the nearest tick. `/joint_states` reports the resulting position in radians and velocity from the change in ticks. `/odom` uses those same positions.
+
+Set `left_encoder_counts_per_rev` and `right_encoder_counts_per_rev` at launch to match the measured counts. Set either value to `0` for continuous Gazebo feedback on that wheel. For an ideal baseline on both wheels, run the following command.
+
+```bash
+ros2 launch mapping_bot_bringup sim.launch.py left_encoder_counts_per_rev:=0 right_encoder_counts_per_rev:=0
+```
 
 ## View and aim the camera in simulation
 
