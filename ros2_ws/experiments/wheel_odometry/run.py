@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Compare Mapping Bot's /odom with the Gazebo axle pose using simulation timestamps."""
+import argparse
+import csv
+import gzip
+import json
+import math
+import os
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+import rclpy
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import TwistStamped
+from nav_msgs.msg import Odometry
+from rclpy.parameter import Parameter
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from sensor_msgs.msg import JointState
+
+# Each segment is duration (s), forward speed (m/s), yaw rate (rad/s).
+QUARTER_TURN = math.pi / (2 * 0.7)
+SCENARIOS = {
+    'straight': [(8.0, 0.12, 0.0)],
+    'pivot': [(4 * QUARTER_TURN, 0.0, 0.7)],
+    'arc': [(4 * QUARTER_TURN, 0.12, 0.7)],
+    'square': [(3.0, 0.12, 0.0), (0.25, 0.0, 0.0),
+               (QUARTER_TURN, 0.0, -0.7), (0.25, 0.0, 0.0)] * 4,
+    'reversals': [(2.0, 0.24, 0.0), (0.5, 0.0, 0.0), (2.0, -0.24, 0.0),
+                  (0.5, 0.0, 0.0), (1.5, 0.16, 1.4), (1.5, -0.16, -1.4),
+                  (1.5, 0.0, 1.8), (1.5, 0.0, -1.8)],
+}
+SURFACES = {'stock': None, 'mu_0.10': 0.10, 'mu_0.01': 0.01}
+SETTLE = 1.0
+COMMAND_PERIOD = 0.04
+
+
+def yaw(x, y, z, w):
+    return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+
+@contextmanager
+def process(command, **options):
+    child = subprocess.Popen(command, start_new_session=True, **options)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGINT)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+def write_world(path, friction):
+    source = Path(get_package_share_directory('mapping_bot_bringup')) / 'worlds' / 'flat.sdf'
+    tree = ET.parse(source)
+    world = tree.find('world')
+    # This benchmark never uses camera data. Skip the rendering system in all trials.
+    world.remove(world.find("plugin[@filename='gz-sim-sensors-system']"))
+    if friction is not None:
+        ground = world.find("model[@name='ground']/link/collision")
+        ode = ET.SubElement(ET.SubElement(ET.SubElement(ground, 'surface'), 'friction'), 'ode')
+        for field in ('mu', 'mu2'):
+            ET.SubElement(ode, field).text = str(friction)
+    tree.write(path, encoding='utf-8', xml_declaration=True)
+
+
+def collect_truth(stream, samples):
+    for line in stream:
+        if not line.startswith('{'):
+            continue
+        message = json.loads(line)
+        stamp = message['header']['stamp']
+        t = int(stamp.get('sec', 0)) + int(stamp.get('nsec', 0)) * 1e-9
+        for pose in message['pose']:
+            if pose['name'] == 'mapping_bot':
+                p, q = pose['position'], pose['orientation']
+                samples.append((t, p.get('x', 0), p.get('y', 0),
+                                yaw(q.get('x', 0), q.get('y', 0), q.get('z', 0), q.get('w', 0))))
+                break
+
+
+@contextmanager
+def ros_node():
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    try:
+        node = rclpy.create_node('wheel_odometry_benchmark', parameter_overrides=[
+            Parameter('use_sim_time', value=True),
+        ])
+        try:
+            yield node
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.try_shutdown()
+
+
+def drive(segments, simulator, truth, counts):
+    odom = []
+    wheel_angles = []
+    with ros_node() as node:
+        def on_odom(message):
+            if (message.header.frame_id, message.child_frame_id) != ('odom', 'base_link'):
+                return
+            t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
+            p, q = message.pose.pose.position, message.pose.pose.orientation
+            odom.append((t, p.x, p.y, yaw(q.x, q.y, q.z, q.w)))
+
+        def on_joints(message):
+            for name in ('left_wheel_joint', 'right_wheel_joint'):
+                if name in message.name:
+                    wheel_angles.append(message.position[message.name.index(name)])
+
+        node.create_subscription(Odometry, '/odom', on_odom, qos_profile_sensor_data)
+        node.create_subscription(JointState, '/joint_states', on_joints, qos_profile_sensor_data)
+        commands = node.create_publisher(TwistStamped, '/cmd_vel', 10)
+        deadline = time.monotonic() + 100
+        start = None
+        next_command = None
+        command_times = []
+        segment_ends = np.cumsum([duration for duration, _, _ in segments])
+        while time.monotonic() < deadline and simulator.poll() is None:
+            rclpy.spin_once(node, timeout_sec=0.01)
+            now = node.get_clock().now()
+            t = now.nanoseconds * 1e-9
+            if start is None:
+                if t > 0 and odom and truth and wheel_angles and commands.get_subscription_count():
+                    start = t + 1.0
+                    next_command = start
+                continue
+            elapsed = t - start
+            if elapsed >= segment_ends[-1] + SETTLE + 0.2:
+                if len(command_times) < 2 or max(np.diff(command_times)) > 0.15:
+                    raise RuntimeError('Command stream had a gap over 150 ms of simulation time')
+                if counts:
+                    ticks = np.asarray(wheel_angles) * counts / (2 * math.pi)
+                    if np.max(np.abs(ticks - np.rint(ticks))) > 1e-6:
+                        raise RuntimeError('Joint positions were off the requested encoder grid')
+                return start, segment_ends[-1] + SETTLE, odom
+            if t >= next_command:
+                index = np.searchsorted(segment_ends, elapsed, side='right')
+                _, linear, angular = segments[index] if index < len(segments) else (0.0, 0.0, 0.0)
+                message = TwistStamped()
+                message.header.stamp = now.to_msg()
+                message.header.frame_id = 'base_link'
+                message.twist.linear.x = linear
+                message.twist.angular.z = angular
+                commands.publish(message)
+                next_command = t + COMMAND_PERIOD
+                command_times.append(t)
+        raise RuntimeError('Timed out waiting for simulation, ground truth, odometry or commands')
+
+
+def relative_pose(poses):
+    x, y = (poses[:, :2] - poses[0, :2]).T
+    heading = poses[:, 2]
+    c, s = np.cos(heading[0]), np.sin(heading[0])
+    return np.column_stack((c * x + s * y, -s * x + c * y, heading - heading[0]))
+
+
+def align(start, duration, odom_samples, truth_samples):
+    odom = np.asarray(odom_samples)
+    truth = np.asarray(truth_samples)
+    if np.any(np.diff(odom[:, 0]) <= 0) or np.any(np.diff(truth[:, 0]) <= 0):
+        raise RuntimeError('Pose timestamps must be strictly increasing')
+    odom = odom[(odom[:, 0] >= start - 0.25) & (odom[:, 0] <= start + duration)]
+    t = odom[:, 0]
+    if t[0] > start - 0.16 or t[-1] < start + duration - 0.09:
+        raise RuntimeError('Odometry does not cover the trial')
+    right = np.searchsorted(truth[:, 0], t)
+    if right[0] == 0 or right[-1] == len(truth):
+        raise RuntimeError('Odometry is not bracketed by Gazebo samples')
+    truth_gap = max(truth[right, 0] - truth[right - 1, 0])
+    if truth_gap > 0.07 or max(np.diff(t)) > 0.12:
+        raise RuntimeError('Missing samples while aligning odometry and ground truth')
+    odom[:, 3] = np.unwrap(odom[:, 3])
+    truth[:, 3] = np.unwrap(truth[:, 3])
+    reference = np.column_stack([
+        np.interp(t, truth[:, 0], truth[:, column]) for column in (1, 2, 3)
+    ])
+    return t - start, relative_pose(odom[:, 1:]), relative_pose(reference), truth_gap
+
+
+def run_trial(world, directory, scenario, counts):
+    directory.mkdir(parents=True, exist_ok=True)
+    truth = []
+    launch = [
+        'ros2', 'launch', 'mapping_bot_bringup', 'sim.launch.py',
+        'gui:=false', 'rviz:=false', f'world_file:={world}',
+        f'left_encoder_counts_per_rev:={counts}', f'right_encoder_counts_per_rev:={counts}',
+    ]
+    with (directory / 'launch.log').open('w') as launch_log, (
+        directory / 'truth.log'
+    ).open('w') as truth_log, process(launch, stdout=launch_log, stderr=subprocess.STDOUT) as sim:
+        command = ['stdbuf', '-oL', 'gz', 'topic', '-e', '--json-output',
+                   '-t', '/world/flat/dynamic_pose/info']
+        with process(command, stdout=subprocess.PIPE, stderr=truth_log, text=True) as echo:
+            reader = threading.Thread(target=collect_truth, args=(echo.stdout, truth), daemon=True)
+            reader.start()
+            try:
+                start, duration, odom = drive(SCENARIOS[scenario], sim, truth, counts)
+                return align(start, duration, odom, truth.copy())
+            finally:
+                # Stop the producer before joining the consumer.
+                if echo.poll() is None:
+                    os.killpg(echo.pid, signal.SIGINT)
+                reader.join(timeout=3)
+
+
+def save_trial(directory, aligned):
+    t, odom, truth, truth_gap = aligned
+    error = np.linalg.norm(odom[:, :2] - truth[:, :2], axis=1)
+    yaw_error = np.rad2deg(odom[:, 2] - truth[:, 2])
+    with gzip.open(directory / 'poses.csv.gz', 'wt', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(('sim_s', 'odom_x_m', 'odom_y_m', 'odom_yaw_rad',
+                         'truth_x_m', 'truth_y_m', 'truth_yaw_rad'))
+        writer.writerows(np.round(np.column_stack((t, odom, truth)), 8))
+    metrics = {
+        'samples': len(t),
+        'max_truth_bracket_s': truth_gap,
+        'pos_rmse_m': np.sqrt(np.mean(error ** 2)),
+        'pos_peak_m': np.max(error),
+        'pos_final_m': error[-1],
+        'yaw_rmse_deg': np.sqrt(np.mean(yaw_error ** 2)),
+        'yaw_final_deg': yaw_error[-1],
+        'truth_travel_m': np.linalg.norm(np.diff(truth[:, :2], axis=0), axis=1).sum(),
+        'odom_travel_m': np.linalg.norm(np.diff(odom[:, :2], axis=0), axis=1).sum(),
+        'truth_final_yaw_deg': np.rad2deg(truth[-1, 2]),
+        'odom_final_yaw_deg': np.rad2deg(odom[-1, 2]),
+    }
+    pending = directory / 'metrics.tmp'
+    pending.write_text(json.dumps(metrics, indent=2) + '\n')
+    pending.replace(directory / 'metrics.json')
+    return metrics
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--surface', choices=SURFACES, required=True)
+    parser.add_argument('--counts', type=int, choices=(0, 256), default=256)
+    parser.add_argument('--scenario', choices=SCENARIOS, action='append')
+    parser.add_argument('--repeat', type=int, default=1)
+    parser.add_argument('--resume', action='store_true', help='Skip trials with saved metrics')
+    parser.add_argument('--domain', type=int, required=True,
+                        help='Unused ROS_DOMAIN_ID for isolating benchmark traffic')
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error('--repeat must be positive')
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    output = args.output.resolve()
+    os.environ['ROS_DOMAIN_ID'] = str(args.domain)
+    os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+    os.environ['ROS_LOG_DIR'] = str(output / 'ros_logs')
+    scenarios = args.scenario or SCENARIOS
+    with tempfile.TemporaryDirectory(prefix='mapping-bot-odometry-') as temp:
+        world = Path(temp) / 'flat.sdf'
+        write_world(world, SURFACES[args.surface])
+        for trial in range(1, args.repeat + 1):
+            for scenario in scenarios:
+                os.environ['GZ_PARTITION'] = f'mapping_bot_odom_{os.getpid()}_{trial}_{scenario}'
+                run_id = f'{args.surface}/{args.counts}/{scenario}/{trial}'
+                directory = output / run_id
+                if (directory / 'metrics.json').exists():
+                    if args.resume:
+                        continue
+                    raise FileExistsError(f'Results already exist in {directory}')
+                metrics = save_trial(directory, run_trial(world, directory, scenario, args.counts))
+                print(f'{run_id}  RMSE {metrics["pos_rmse_m"]:.4f} m  '
+                      f'final yaw error {metrics["yaw_final_deg"]:+.2f} deg', flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -15,9 +15,14 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
+    default_world = Path(get_package_share_directory('mapping_bot_bringup')) / 'worlds' / 'flat.sdf'
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument(
+            'world_file', default_value=str(default_world),
+            description='SDF world file. The world must be named flat.',
+        ),
         DeclareLaunchArgument(
             'left_encoder_counts_per_rev', default_value='256',
             description='Decoded counts per left wheel revolution. Use 0 for ideal feedback.',
@@ -76,7 +81,7 @@ def launch_simulation(context):
             return [Shutdown(reason='Unable to activate the ROS 2 controllers')]
         return []
 
-    world = shlex.quote(str(bringup / 'worlds' / 'flat.sdf'))
+    world = shlex.quote(LaunchConfiguration('world_file').perform(context))
     server_only = PythonExpression(["'' if '", LaunchConfiguration('gui'), "' == 'true' else ' -s'"])
 
     return [

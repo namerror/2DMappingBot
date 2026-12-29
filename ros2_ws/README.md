@@ -43,6 +43,8 @@ Set `left_encoder_counts_per_rev` and `right_encoder_counts_per_rev` at launch t
 ros2 launch mapping_bot_bringup sim.launch.py left_encoder_counts_per_rev:=0 right_encoder_counts_per_rev:=0
 ```
 
+The [wheel odometry benchmark](experiments/wheel_odometry/README.md) compares `/odom` against Gazebo ground truth across drive patterns and floor friction settings.
+
 ## View and aim the camera in simulation
 
 RViz opens the **XIAO Sense Camera** panel with the live Gazebo feed from the lens on the pitch stage. The flat world has two visual targets to make changes in aim visible without adding collisions. The simulation of the Seeed XIAO ESP32-S3 Sense uses 640 × 480 RGB at 15 Hz of simulation time and an estimated 65° horizontal field of view. [Seeed camera documentation](https://wiki.seeedstudio.com/xiao_esp32s3_camera_usage/)
