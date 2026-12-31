@@ -14,4 +14,5 @@ pluginlib_export_plugin_description_file(gz_ros2_control wheel_encoders.xml)
 install(TARGETS mapping_bot_wheel_encoders LIBRARY DESTINATION lib)
 
 install(DIRECTORY config launch worlds DESTINATION share/${PROJECT_NAME})
+install(PROGRAMS scripts/imu_slip_monitor DESTINATION lib/${PROJECT_NAME})
 ament_package()

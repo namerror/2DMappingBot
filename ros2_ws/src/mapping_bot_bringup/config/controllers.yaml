@@ -19,10 +19,14 @@ diff_drive_controller:
     open_loop: false
     position_feedback: true
     cmd_vel_timeout: 0.5
-    publish_rate: 30.0
+    # Publish each velocity estimate so quantized ticks are sampled uniformly.
+    publish_rate: 50.0
+    velocity_rolling_window_size: 4
     odom_frame_id: odom
     base_frame_id: base_link
-    enable_odom_tf: true
+    # The EKF owns odom -> base_link. /odom remains the wheel-only measurement.
+    enable_odom_tf: false
+    twist_covariance_diagonal: [0.0001, 0.0004, 1.0, 1.0, 1.0, 0.04]
 
 camera_position_controller:
   ros__parameters:

@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Condition the simulated MPU6050 message and compare encoder and IMU motion."""
+
+from collections import deque
+from itertools import pairwise
+from math import isfinite
+
+import rclpy
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Imu
+
+
+def stamp_seconds(message):
+    stamp = message.header.stamp
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+def window(samples, start, end, max_gap):
+    """Clip samples to a time interval, interpolating at its edges."""
+    while len(samples) > 1 and samples[1][0] <= start:
+        samples.popleft()
+    clipped = []
+    for left, right in pairwise(samples):
+        if right[0] <= start:
+            continue
+        if left[0] >= end:
+            break
+        dt = right[0] - left[0]
+        if dt > max_gap or (not clipped and left[0] > start):
+            return []
+        if not clipped:
+            fraction = (start - left[0]) / dt
+            clipped.append((start, *(a + fraction * (b - a)
+                                     for a, b in zip(left[1:], right[1:]))))
+        if right[0] >= end:
+            fraction = (end - left[0]) / dt
+            clipped.append((end, *(a + fraction * (b - a)
+                                   for a, b in zip(left[1:], right[1:]))))
+            return clipped
+        clipped.append(right)
+    return []
+
+
+def integral(samples, column):
+    return sum(
+        (right[0] - left[0]) * (right[column] + left[column]) / 2
+        for left, right in pairwise(samples)
+    )
+
+
+class ImuSlipMonitor(Node):
+    def __init__(self):
+        super().__init__('imu_slip_monitor')
+        self.wheel_delay = self.declare_parameter('wheel_twist_delay_s', 0.04).value
+        self.duration = self.declare_parameter('comparison_window_s', 0.35).value
+        self.turn_threshold = self.declare_parameter('turn_threshold_rad_s', 0.07).value
+        self.forward_threshold = self.declare_parameter('longitudinal_threshold_m_s', 0.08).value
+        self.imu = deque(maxlen=512)
+        self.wheels = deque(maxlen=256)
+        self.stationary = deque()
+        self.forward_baseline = None
+        self.imu_pub = self.create_publisher(Imu, '/imu/data_raw', qos_profile_sensor_data)
+        self.diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
+        self.create_subscription(Imu, '/imu/gazebo', self.on_imu, qos_profile_sensor_data)
+        self.create_subscription(Odometry, '/odom', self.on_wheels, qos_profile_sensor_data)
+
+    def on_imu(self, message):
+        if message.header.frame_id != 'base_link':
+            return
+        t = stamp_seconds(message)
+        acceleration = message.linear_acceleration.x
+        yaw_rate = message.angular_velocity.z
+        if not all(map(isfinite, (acceleration, yaw_rate))):
+            return
+        if self.imu and t <= self.imu[-1][0]:
+            if t < self.imu[-1][0]:
+                self.imu.clear()
+                self.wheels.clear()
+                self.stationary.clear()
+                self.forward_baseline = None
+            else:
+                return
+        self.imu.append((t, acceleration, yaw_rate))
+        # The gyro variance includes a floor for physics noise. Acceleration variance is
+        # the injected noise, since effective acceleration errors depend on the maneuver.
+        message.orientation_covariance[0] = -1.0
+        message.angular_velocity_covariance = [0.0001, 0., 0., 0., 0.0001, 0., 0., 0., 0.0001]
+        message.linear_acceleration_covariance = [0.0009, 0., 0., 0., 0.0009, 0., 0., 0., 0.0009]
+        self.imu_pub.publish(message)
+
+    def on_wheels(self, message):
+        if message.child_frame_id != 'base_link':
+            return
+        t = stamp_seconds(message) - self.wheel_delay
+        speed = message.twist.twist.linear.x
+        yaw_rate = message.twist.twist.angular.z
+        if not all(map(isfinite, (speed, yaw_rate))):
+            return
+        if self.wheels and t <= self.wheels[-1][0]:
+            if t < self.wheels[-1][0]:
+                self.wheels.clear()
+                self.stationary.clear()
+                self.forward_baseline = None
+            else:
+                return
+        self.wheels.append((t, speed, yaw_rate))
+
+        start = t - self.duration
+        imu = window(self.imu, start, t, 0.04)
+        wheels = window(self.wheels, start, t, 0.12)
+        if not imu or not wheels:
+            self.stationary.clear()
+            self.publish(message, None, None)
+            return
+
+        gyro_rate = integral(imu, 2) / self.duration
+        turn_error = integral(wheels, 2) / self.duration - gyro_rate
+        if self.forward_baseline is None:
+            self.calibrate_baseline(t, wheels, imu)
+
+        forward_error = None
+        if self.forward_baseline is not None:
+            wheel_delta = wheels[-1][1] - wheels[0][1]
+            imu_delta = integral(imu, 1) - self.forward_baseline * self.duration
+            forward_error = wheel_delta - imu_delta
+        self.publish(message, turn_error, forward_error)
+
+    def calibrate_baseline(self, t, wheels, imu):
+        if (max(abs(sample[1]) for sample in wheels) >= 0.015
+                or max(abs(sample[2]) for sample in wheels) >= 0.05
+                or max(abs(sample[2]) for sample in imu) >= 0.05):
+            self.stationary.clear()
+            return
+        self.stationary.append((t, integral(imu, 1) / self.duration))
+        if t - self.stationary[0][0] >= 0.25:
+            self.forward_baseline = sum(accel for _, accel in self.stationary) / len(self.stationary)
+            self.stationary.clear()
+
+    def publish(self, odom, turn_error, forward_error):
+        diagnostics = DiagnosticArray()
+        diagnostics.header.stamp = odom.header.stamp
+        for name, error, threshold, key, waiting in (
+            ('Turn slip', turn_error, self.turn_threshold, 'wheel_minus_gyro_rad_s',
+             'Waiting for synchronized wheel and IMU data'),
+            ('Longitudinal slip', forward_error, self.forward_threshold, 'wheel_minus_imu_delta_v_m_s',
+             'Waiting for synchronized data and a stationary accelerometer baseline'),
+        ):
+            status = DiagnosticStatus(name=f'Localization: {name}', hardware_id='mapping_bot')
+            if error is None:
+                status.level = DiagnosticStatus.STALE
+                status.message = waiting
+            else:
+                status.level = DiagnosticStatus.WARN if abs(error) >= threshold else DiagnosticStatus.OK
+                status.message = 'Possible slip' if status.level == DiagnosticStatus.WARN else 'Within threshold'
+                status.values = [KeyValue(key=key, value=f'{error:.6f}')]
+            diagnostics.status.append(status)
+        self.diagnostics.publish(diagnostics)
+
+
+def main():
+    rclpy.init()
+    node = ImuSlipMonitor()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -28,10 +28,11 @@ Use `i` to drive forward, `,` to reverse, `j` and `l` to pivot, `u` or `o` for a
 ros2 control list_controllers
 ros2 topic echo /joint_states --once
 ros2 topic echo /odom --once
+ros2 topic echo /odometry/filtered --once
 ros2 run tf2_ros tf2_echo odom camera_optical_frame
 ```
 
-The three controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel`, computes `/odom` from simulated wheel encoder positions, and publishes `odom → base_link`. Gazebo provides the simulation clock. RViz uses the wheel odometry frame. Gazebo's world pose can differ from wheel odometry due to contact and slip, especially during pivots.
+The three controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel` and computes `/odom` from simulated wheel encoder positions. Gazebo provides the simulation clock. RViz uses the fused transform published by the EKF.
 
 ## Simulated wheel encoders
 
@@ -44,6 +45,19 @@ ros2 launch mapping_bot_bringup sim.launch.py left_encoder_counts_per_rev:=0 rig
 ```
 
 The [wheel odometry benchmark](experiments/wheel_odometry/README.md) compares `/odom` against Gazebo ground truth across drive patterns and floor friction settings.
+
+## Simulated IMU fusion and slip diagnostics
+
+The simulated MPU6050 sits at the axle midpoint with axes aligned to `base_link`. The IMU is sampled at 100 Hz with Gaussian gyro and accelerometer noise. Keep the robot still for the first second to establish the forward acceleration baseline, which includes the gravity projection from the chassis' resting pitch. Custom worlds used with `world_file:=...` need the `gz-sim-imu-system` plugin from the stock world.
+
+The planar EKF publishes `/odometry/filtered` and owns `odom → base_link`. It fuses wheel forward speed, a soft zero lateral speed constraint, and gyro yaw rate. The raw wheel pose and yaw rate remain available on `/odom`. The slip monitor reports on `/diagnostics` and leaves wheel speed in the estimator. A mismatch can show up as the wheels spin up or stop. Once the wheels spin at constant speed, near-zero acceleration can describe either a stationary chassis or one moving at constant speed.
+
+```bash
+ros2 topic echo /imu/data_raw --once
+ros2 topic echo /diagnostics
+```
+
+See the benchmark for the simulation tuning, thresholds, and how to repeat the [wheel-only and fused comparison](experiments/wheel_odometry/README.md#imu-fusion).
 
 ## View and aim the camera in simulation
 

@@ -120,6 +120,30 @@
   </xacro:macro>
 
   <xacro:if value="$(arg sim)">
+    <!-- Place the simulated IMU at the axle midpoint, aligned with base_link. -->
+    <xacro:macro name="imu_noise" params="stddev">
+      <xacro:macro name="noise_axis" params="axis">
+        <xacro:element xacro:name="${axis}">
+          <noise type="gaussian"><stddev>${stddev}</stddev></noise>
+        </xacro:element>
+      </xacro:macro>
+      <xacro:noise_axis axis="x"/>
+      <xacro:noise_axis axis="y"/>
+      <xacro:noise_axis axis="z"/>
+    </xacro:macro>
+    <gazebo reference="base_link">
+      <sensor name="mpu6050" type="imu">
+        <always_on>true</always_on>
+        <update_rate>100</update_rate>
+        <topic>/imu/gazebo</topic>
+        <gz_frame_id>base_link</gz_frame_id>
+        <imu>
+          <enable_orientation>false</enable_orientation>
+          <angular_velocity><xacro:imu_noise stddev="0.003"/></angular_velocity>
+          <linear_acceleration><xacro:imu_noise stddev="0.03"/></linear_acceleration>
+        </imu>
+      </sensor>
+    </gazebo>
     <gazebo reference="camera_link">
       <sensor name="xiao_esp32s3_sense" type="camera">
         <always_on>true</always_on>

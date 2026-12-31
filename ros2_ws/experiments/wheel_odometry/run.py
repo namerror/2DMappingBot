@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Mapping Bot's /odom with the Gazebo axle pose using simulation timestamps."""
+"""Compare Mapping Bot's wheel and optional fused odometry with the Gazebo axle pose."""
 import argparse
 import csv
 import gzip
@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
 from rclpy.parameter import Parameter
@@ -37,7 +38,7 @@ SCENARIOS = {
                   (0.5, 0.0, 0.0), (1.5, 0.16, 1.4), (1.5, -0.16, -1.4),
                   (1.5, 0.0, 1.8), (1.5, 0.0, -1.8)],
 }
-SURFACES = {'stock': None, 'mu_0.10': 0.10, 'mu_0.01': 0.01}
+SURFACES = {'stock': None, 'mu_0.10': 0.10, 'mu_0.01': 0.01, 'mu_0.00': 0.0}
 SETTLE = 1.0
 COMMAND_PERIOD = 0.04
 
@@ -105,24 +106,42 @@ def ros_node():
         rclpy.try_shutdown()
 
 
-def drive(segments, simulator, truth, counts):
+def drive(segments, simulator, truth, counts, fusion):
     odom = []
+    filtered = []
+    slip = []
     wheel_angles = []
     with ros_node() as node:
-        def on_odom(message):
+        def record_pose(message, samples):
             if (message.header.frame_id, message.child_frame_id) != ('odom', 'base_link'):
                 return
             t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
             p, q = message.pose.pose.position, message.pose.pose.orientation
-            odom.append((t, p.x, p.y, yaw(q.x, q.y, q.z, q.w)))
+            samples.append((t, p.x, p.y, yaw(q.x, q.y, q.z, q.w)))
+
+        def record_slip(message):
+            statuses = {status.name: status for status in message.status}
+            turn = statuses.get('Localization: Turn slip')
+            longitudinal = statuses.get('Localization: Longitudinal slip')
+            if turn is None or longitudinal is None or not turn.values or not longitudinal.values:
+                return
+            t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
+            slip.append((t, float(turn.values[0].value), turn.level == DiagnosticStatus.WARN,
+                         float(longitudinal.values[0].value),
+                         longitudinal.level == DiagnosticStatus.WARN))
 
         def on_joints(message):
             for name in ('left_wheel_joint', 'right_wheel_joint'):
                 if name in message.name:
                     wheel_angles.append(message.position[message.name.index(name)])
 
-        node.create_subscription(Odometry, '/odom', on_odom, qos_profile_sensor_data)
+        node.create_subscription(Odometry, '/odom', lambda msg: record_pose(msg, odom),
+                                 qos_profile_sensor_data)
         node.create_subscription(JointState, '/joint_states', on_joints, qos_profile_sensor_data)
+        if fusion:
+            node.create_subscription(Odometry, '/odometry/filtered',
+                                     lambda msg: record_pose(msg, filtered), qos_profile_sensor_data)
+            node.create_subscription(DiagnosticArray, '/diagnostics', record_slip, 10)
         commands = node.create_publisher(TwistStamped, '/cmd_vel', 10)
         deadline = time.monotonic() + 100
         start = None
@@ -134,7 +153,8 @@ def drive(segments, simulator, truth, counts):
             now = node.get_clock().now()
             t = now.nanoseconds * 1e-9
             if start is None:
-                if t > 0 and odom and truth and wheel_angles and commands.get_subscription_count():
+                ready = t > 0 and odom and truth and wheel_angles and commands.get_subscription_count()
+                if ready and (not fusion or (filtered and slip)):
                     start = t + 1.0
                     next_command = start
                 continue
@@ -146,7 +166,7 @@ def drive(segments, simulator, truth, counts):
                     ticks = np.asarray(wheel_angles) * counts / (2 * math.pi)
                     if np.max(np.abs(ticks - np.rint(ticks))) > 1e-6:
                         raise RuntimeError('Joint positions were off the requested encoder grid')
-                return start, segment_ends[-1] + SETTLE, odom
+                return start, segment_ends[-1] + SETTLE, odom, filtered, slip
             if t >= next_command:
                 index = np.searchsorted(segment_ends, elapsed, side='right')
                 _, linear, angular = segments[index] if index < len(segments) else (0.0, 0.0, 0.0)
@@ -191,7 +211,7 @@ def align(start, duration, odom_samples, truth_samples):
     return t - start, relative_pose(odom[:, 1:]), relative_pose(reference), truth_gap
 
 
-def run_trial(world, directory, scenario, counts):
+def run_trial(world, directory, scenario, counts, fusion):
     directory.mkdir(parents=True, exist_ok=True)
     truth = []
     launch = [
@@ -208,8 +228,15 @@ def run_trial(world, directory, scenario, counts):
             reader = threading.Thread(target=collect_truth, args=(echo.stdout, truth), daemon=True)
             reader.start()
             try:
-                start, duration, odom = drive(SCENARIOS[scenario], sim, truth, counts)
-                return align(start, duration, odom, truth.copy())
+                start, duration, odom, filtered, slip = drive(SCENARIOS[scenario], sim, truth, counts, fusion)
+                reference = truth.copy()
+                wheel = align(start, duration, odom, reference)
+                if not fusion:
+                    return wheel, None, None
+                comparison = align(start, duration, filtered, reference)
+                slip = np.asarray(slip)
+                slip[:, 0] -= start
+                return wheel, comparison, slip[(slip[:, 0] >= -0.25) & (slip[:, 0] <= duration)]
             finally:
                 # Stop the producer before joining the consumer.
                 if echo.poll() is None:
@@ -217,7 +244,8 @@ def run_trial(world, directory, scenario, counts):
                 reader.join(timeout=3)
 
 
-def save_trial(directory, aligned):
+def save_pose(directory, aligned):
+    directory.mkdir(parents=True, exist_ok=True)
     t, odom, truth, truth_gap = aligned
     error = np.linalg.norm(odom[:, :2] - truth[:, :2], axis=1)
     yaw_error = np.rad2deg(odom[:, 2] - truth[:, 2])
@@ -239,6 +267,28 @@ def save_trial(directory, aligned):
         'truth_final_yaw_deg': np.rad2deg(truth[-1, 2]),
         'odom_final_yaw_deg': np.rad2deg(odom[-1, 2]),
     }
+    return metrics
+
+
+def save_trial(directory, aligned, filtered, slip):
+    metrics = save_pose(directory, aligned)
+    if filtered is not None:
+        if (len(slip) < 2 or slip[0, 0] > -0.16 or slip[-1, 0] < aligned[0][-1] - 0.12
+                or max(np.diff(slip[:, 0])) > 0.12):
+            raise RuntimeError('Slip diagnostics did not cover the trial')
+        metrics['filtered'] = save_pose(directory / 'filtered', filtered)
+        with (directory / 'slip.csv').open('w', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(('sim_s', 'wheel_minus_gyro_rad_s', 'turn_warn',
+                             'wheel_minus_imu_delta_v_m_s', 'longitudinal_warn'))
+            writer.writerows(slip)
+        metrics['slip'] = {
+            'samples': len(slip),
+            'peak_turn_residual_rad_s': np.max(np.abs(slip[:, 1])),
+            'turn_warning_samples': int(slip[:, 2].sum()),
+            'peak_longitudinal_residual_m_s': np.max(np.abs(slip[:, 3])),
+            'longitudinal_warning_samples': int(slip[:, 4].sum()),
+        }
     pending = directory / 'metrics.tmp'
     pending.write_text(json.dumps(metrics, indent=2) + '\n')
     pending.replace(directory / 'metrics.json')
@@ -253,6 +303,8 @@ def main():
     parser.add_argument('--scenario', choices=SCENARIOS, action='append')
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--resume', action='store_true', help='Skip trials with saved metrics')
+    parser.add_argument('--fusion', action='store_true',
+                        help='Record filtered odometry and slip diagnostics alongside wheel odometry')
     parser.add_argument('--domain', type=int, required=True,
                         help='Unused ROS_DOMAIN_ID for isolating benchmark traffic')
     args = parser.parse_args()
@@ -276,13 +328,19 @@ def main():
                 os.environ['GZ_PARTITION'] = f'mapping_bot_odom_{os.getpid()}_{trial}_{scenario}'
                 run_id = f'{args.surface}/{args.counts}/{scenario}/{trial}'
                 directory = output / run_id
-                if (directory / 'metrics.json').exists():
-                    if args.resume:
+                saved = directory / 'metrics.json'
+                if saved.exists():
+                    if args.resume and args.fusion == ('filtered' in json.loads(saved.read_text())):
                         continue
                     raise FileExistsError(f'Results already exist in {directory}')
-                metrics = save_trial(directory, run_trial(world, directory, scenario, args.counts))
-                print(f'{run_id}  RMSE {metrics["pos_rmse_m"]:.4f} m  '
-                      f'final yaw error {metrics["yaw_final_deg"]:+.2f} deg', flush=True)
+                metrics = save_trial(directory, *run_trial(world, directory, scenario, args.counts, args.fusion))
+                summary = (f'{run_id}  wheels RMSE {metrics["pos_rmse_m"]:.4f} m  '
+                           f'final yaw error {metrics["yaw_final_deg"]:+.2f} deg')
+                if args.fusion:
+                    filtered = metrics['filtered']
+                    summary += (f'  |  EKF RMSE {filtered["pos_rmse_m"]:.4f} m  '
+                                f'final yaw error {filtered["yaw_final_deg"]:+.2f} deg')
+                print(summary, flush=True)
 
 
 if __name__ == '__main__':

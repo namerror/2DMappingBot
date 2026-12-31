@@ -4,13 +4,19 @@
 
 Use the [Gazebo wheel odometry benchmark](../ros2_ws/experiments/wheel_odometry/README.md) as the baseline for comparing estimators. Prioritize heading error during turns and position drift on closed paths.
 
+### IMU fusion in simulation
+
+- [x] Publish simulated MPU6050 gyro and accelerometer data with Gazebo timestamps and base-aligned axes.
+- [x] Fuse encoder forward speed and gyro yaw rate in a planar `robot_localization` EKF. The EKF owns `odom → base_link`.
+- [x] Compare wheel and gyro yaw rates for turn slip and compare changes in wheel speed with short-window IMU acceleration for longitudinal slip. See the [Gazebo fusion results](../ros2_ws/experiments/wheel_odometry/README.md#imu-fusion).
+
 ### Physical wheel odometry and IMU fusion
 
 - [ ] Add encoders to both drive wheels and verify decoded counts per wheel revolution and direction. Send synchronized, timestamped cumulative counts from the ESP32 and handle counter resets and stale samples.
 - [ ] Add independent wheel velocity targets and measured wheel states to the hardware interface so the ROS 2 drive controller can publish wheel odometry on the physical robot.
 - [ ] Calibrate the effective left and right wheel radii and track width using measured straight runs and clockwise and counterclockwise turns or squares. Reserve separate runs to validate the calibration on the intended maze floor.
 - [ ] Publish timestamped MPU6050 gyro data in ROS 2. Verify axis alignment, estimate stationary bias, and measure sensor uncertainty.
-- [ ] Use a planar `robot_localization` EKF to fuse wheel forward speed and gyro yaw rate. Compare wheel and gyro yaw rates to flag possible turn slip. Keep one publisher for the fused `odom → base_link` transform.
+- [ ] Carry the planar EKF and slip diagnostics over to the physical robot. Retune covariances and thresholds on logged runs with calibrated IMU bias and axis alignment.
 
 ### Camera-based position correction
 

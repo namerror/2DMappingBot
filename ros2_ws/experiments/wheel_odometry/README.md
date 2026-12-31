@@ -6,7 +6,7 @@ The simulated `/odom` tracked a slow straight drive closely on the stock floor. 
 
 Gazebo's drive joints expose their accumulated angles through the custom `WheelEncoders` hardware plugin. At 256 decoded counts per wheel revolution, it rounds each accumulated angle to the nearest tick. At 0 counts per revolution, it passes through the continuous simulated joint angle. The nominal radius is 34.46 mm, which gives 0.846 mm of wheel travel per tick. The nominal wheel separation is 132.38 mm, so one tick of left–right differential travel gives about 0.366° of inferred yaw.
 
-The ROS 2 `diff_drive_controller` uses position feedback with `open_loop: false`. It computes forward travel as the mean of the two wheel travels and yaw change as their difference divided by wheel separation. It integrates those increments into `/odom` and publishes `odom → base_link`. In the benchmark, the controller sees simulated wheel motion while the reference is Gazebo's world pose of the axle midpoint, sampled independently of the controller. [Jazzy controller documentation](https://control.ros.org/jazzy/doc/ros2_controllers/diff_drive_controller/doc/userdoc.html)
+The ROS 2 `diff_drive_controller` uses position feedback with `open_loop: false`. It computes forward travel as the mean of the two wheel travels and yaw change as their difference divided by wheel separation. It integrates those increments into `/odom`. In the benchmark, the controller sees simulated wheel motion while the reference is Gazebo's world pose of the axle midpoint, sampled independently of the controller. [Jazzy controller documentation](https://control.ros.org/jazzy/doc/ros2_controllers/diff_drive_controller/doc/userdoc.html)
 
 ## Method
 
@@ -59,7 +59,7 @@ Even with physical encoders installed, several effects matter:
 - **Contact and geometry.** Encoders measure shaft rotation. Wheel spin, sideways skid, a wheel lifting or crossing a seam, and caster swivel or scrub can change the relationship between wheel travel and chassis travel. The DART contact model, simplified collision cylinders, and assumed mass and inertia leave the exact simulated turning error uncalibrated for hardware. An effective radius mismatch of 1% between wheels on a 132 mm track can cause about 4.3° of heading change and 3.8 cm of lateral displacement over 1 m of nominal straight travel, even with perfect count capture. Effective rolling radius depends on tire condition and load. Effective track width depends on how the wheels contact the floor when turning. [Borenstein and Feng's measurement and calibration study](https://web.cecs.pdx.edu/~mperkows/CLASS_479/S2006/Paper-correction-odometry-error.pdf)
 - **Encoders and telemetry.** Measure decoded counts per wheel revolution, including any gearbox and quadrature multiplier, and verify sign on both sides. Low-speed count steps add velocity jitter. Real wiring, missed edges, reset or rollover, backlash, and stale or delayed serial samples can damage position or time continuity. Use both cumulative counts from the same MCU-timestamped sample, detect resets and dropouts, and verify units and joint direction. Accumulated counts can recover displacement across a missed packet if the counters themselves remain valid.
 - **Actuation.** Gazebo tracks wheel velocity targets. On hardware, PWM deadband, unequal motors, battery sag, saturation and acceleration limits change the executed motion. Independent wheel velocity targets and measured wheel joint states are needed to run the simulated controller's command interface on the robot. Closed-loop wheel speed control improves repeatability but cannot measure slip.
-- **Localization and uncertainty.** Calibrated wheel odometry can supply short-term `odom → base_link`. The current config inherits all-zero pose and twist covariance diagonals, so it needs measured uncertainty before fusion. A calibrated gyro can help constrain short-term yaw, but will drift and cannot recover common-mode longitudinal slip. For a stable pose in a maze or map, add independent observations such as fixed visual landmarks or range-scan matching through a localization or SLAM system that owns `map → odom`. [Jazzy controller covariance settings](https://control.ros.org/jazzy/doc/ros2_controllers/diff_drive_controller/doc/userdoc.html), [ROS REP 105](https://www.ros.org/reps/rep-0105.html)
+- **Localization and uncertainty.** Calibrated wheel odometry can supply short-term `odom → base_link`. The simulation wheel twist covariances are starting values for the EKF and need to be remeasured on hardware. A calibrated gyro can help constrain short-term yaw, but will drift and cannot recover common-mode longitudinal slip. For a stable pose in a maze or map, add independent observations such as fixed visual landmarks or range-scan matching through a localization or SLAM system that owns `map → odom`. [Jazzy controller covariance settings](https://control.ros.org/jazzy/doc/ros2_controllers/diff_drive_controller/doc/userdoc.html), [ROS REP 105](https://www.ros.org/reps/rep-0105.html)
 
 For a hardware acceptance test, capture axle pose against an independent overhead camera or motion-capture reference. Verify counts on a stand, then calibrate left/right rolling scale on measured straight runs and effective track width on turns. Repeat squares in both directions and test arcs, starts and reversals on the intended maze floor, across representative loads and battery states. Reserve runs for validation and compare peak path error, endpoint error, and heading error against the application's clearance and mapping error budget. Physical accuracy remains unmeasured.
 
@@ -84,3 +84,45 @@ done
 ```
 
 Add `--scenario pivot` to run that scenario alone, or `--resume` to keep completed runs after an interruption. Each trial writes compressed aligned poses, metrics, and launch logs to the output directory.
+
+## IMU fusion
+
+The simulation EKF uses encoder forward speed, zero lateral speed with a soft covariance, and the simulated MPU6050 yaw rate. It publishes `/odometry/filtered` at 50 Hz and owns `odom → base_link`. Gyro yaw rate and encoder speed constrain relative motion, so yaw and position remain subject to drift. The benchmark uses Gazebo world pose only as a reference. [robot_localization configuration](https://docs.ros.org/en/jazzy/p/robot_localization/doc/configuring_robot_localization.html) · [Gazebo IMU](https://gazebosim.org/docs/harmonic/sensors/#imu-sensor)
+
+The velocity rolling mean was shortened from ten to four encoder updates to reduce lag. Publishing each controller update at 50 Hz avoids uneven sampling of the quantized speed. The EKF uses standard deviations of 0.01 m/s for wheel forward speed, 0.02 m/s for the lateral constraint, and 0.01 rad/s for the gyro, with the default process covariance. The forward value covers the scale of quantization over the 80 ms wheel window. The gyro value allows for simulated dynamics beyond the injected 0.003 rad/s white noise.
+
+The slip monitor aligns the center of the rolling wheel measurements with the IMU time series. Over a shared 0.35 s window, it checks the mean encoder yaw rate against the mean gyro yaw rate and flags a difference of at least 0.07 rad/s. For longitudinal slip, it compares the change in wheel forward speed with the integral of forward acceleration after subtracting the stationary baseline. It warns at 0.08 m/s. The low-traction trials showed that a yaw mismatch can have either sign.
+
+Pitch changes, vibration, and rapid maneuvers can also produce a longitudinal warning. The accelerometer reports changes in speed over short windows. During sustained constant-speed wheel spin, the signal can drop below threshold even if the chassis remains stationary. An EKF alone cannot reliably infer absolute forward speed from these signals during sustained slip. Recovering translation then requires an independent speed or position reference, such as a passive tracking wheel or visual odometry.
+
+### Tuned Gazebo results
+
+With 256 counts per revolution, each row below compares the two estimates from the same run. Position error is XY distance to Gazebo ground truth.
+
+| Surface and maneuver | Wheel → EKF final yaw error | Wheel → EKF XY RMSE | Wheel → EKF final XY error |
+|---|---:|---:|---:|
+| Stock straight | 0.00° → +0.12° | 0.09 → 0.27 cm | 0.04 → 0.44 cm |
+| Stock pivot | −47.43° → −0.47° | 0.58 → 0.58 cm | 0.09 → 0.09 cm |
+| Stock square | +63.50° → +0.40° | 14.91 → 0.40 cm | 23.86 → 0.39 cm |
+| Stock reversals | +8.87° → −0.08° | 1.27 → 1.13 cm | 2.00 → 1.14 cm |
+| μ = 0.01 pivot | +64.24° → −0.31° | 0.30 → 0.30 cm | 0.35 → 0.35 cm |
+| μ = 0.01 square | −120.06° → +0.13° | 33.75 → 5.61 cm | 47.87 → 4.20 cm |
+
+Both zero-friction straight trials left the axle effectively stationary while the wheels reported about 0.96 m of travel. Longitudinal warnings began within 0.08 s of the start command, cleared as wheel speed settled, and returned when the wheels stopped. No longitudinal warnings occurred in the stock straight run. The stock square and reversal runs also produced occasional longitudinal warnings. The zero-friction EKF still accumulated about 0.97 m of false translation because the diagnostic does not change its wheel speed input.
+
+### Run the fusion comparison
+
+Use the same build and setup commands as above, with a fresh output directory.
+
+```bash
+experiment=ros2_ws/experiments/wheel_odometry
+output="$(mktemp -d)"
+/usr/bin/python3 "$experiment/run.py" "$output" --domain 78 --surface stock --fusion \
+  --scenario straight --scenario pivot --scenario square --scenario reversals
+/usr/bin/python3 "$experiment/run.py" "$output" --domain 78 --surface mu_0.01 --fusion \
+  --scenario pivot --scenario square
+/usr/bin/python3 "$experiment/run.py" "$output" --domain 78 --surface mu_0.00 --fusion \
+  --scenario straight --repeat 2
+```
+
+`--fusion` adds the filtered trajectory, per-sample residuals and warning flags in `slip.csv`, and a side-by-side comparison in `metrics.json`.
