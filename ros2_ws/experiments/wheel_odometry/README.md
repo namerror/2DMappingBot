@@ -126,3 +126,32 @@ output="$(mktemp -d)"
 ```
 
 `--fusion` adds the filtered trajectory, per-sample residuals and warning flags in `slip.csv`, and a side-by-side comparison in `metrics.json`.
+
+### Compare the camera-assisted EKF
+
+`--visual-fusion` runs two copies of the planar EKF on the same Gazebo run. The baseline receives raw wheel twist. The camera-assisted EKF receives wheel twist with a zero forward-speed measurement substituted during confirmed visual stationarity and sustained wheel motion. Both use the same gyro and filter settings. Gazebo axle pose is the reference for both estimates.
+
+With 256 encoder counts per revolution, the zero-friction trials produced these errors while the chassis stayed effectively still.
+
+| Zero-friction trial | Baseline XY RMSE | Camera-assisted XY RMSE | Baseline final XY error | Camera-assisted final XY error |
+|---|---:|---:|---:|---:|
+| 1 | 60.4 cm | 18.6 cm | 96.7 cm | 34.0 cm |
+| 2 | 60.2 cm | 6.0 cm | 96.4 cm | 7.7 cm |
+
+The first wheel corrections arrived 0.44 and 0.52 seconds into the runs. Correction gaps during missed frames account for some of the remaining drift. The constraint changed zero wheel samples during the workshop crawl, straight, pivot, and reversals, during the low-traction straight and square, and during the run without camera frames. The paired XY RMSE differed by less than 0.02 cm across those seven trials.
+
+```bash
+experiment=ros2_ws/experiments/wheel_odometry
+output="$(mktemp -d)"
+xvfb-run -a /usr/bin/python3 "$experiment/run.py" "$output/slip" \
+  --domain 78 --visual-fusion --surface mu_0.00 --scenario straight --repeat 2
+xvfb-run -a /usr/bin/python3 "$experiment/run.py" "$output/workshop" \
+  --domain 78 --visual-fusion --world workshop --surface stock \
+  --scenario crawl --scenario straight --scenario pivot --scenario reversals
+xvfb-run -a /usr/bin/python3 "$experiment/run.py" "$output/traction" \
+  --domain 78 --visual-fusion --surface mu_0.01 --scenario straight --scenario square
+/usr/bin/python3 "$experiment/run.py" "$output/no-camera" \
+  --domain 78 --visual-fusion --camera-off --surface stock --scenario straight
+```
+
+`metrics.json` records `filtered` for the baseline and `visual` for the camera-assisted EKF. `wheel_twists.csv` records both EKF wheel inputs at matched timestamps, and `visual_status.csv` records the camera verdicts and constraint state. `--camera-off` exercises the wheel pass-through with no image frames.

@@ -36,7 +36,7 @@ ros2 topic echo /odometry/filtered --once
 ros2 run tf2_ros tf2_echo odom camera_optical_frame
 ```
 
-The three controllers should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel` and computes `/odom` from simulated wheel encoder positions. Gazebo provides the simulation clock. RViz uses the fused transform published by the EKF.
+The joint state broadcaster and drive controller should be active. `diff_drive_controller` accepts `geometry_msgs/msg/TwistStamped` on `/cmd_vel` and computes `/odom` from simulated wheel encoder positions. Gazebo provides the simulation clock. RViz uses the fused transform published by the EKF.
 
 ## Simulated wheel encoders
 
@@ -54,7 +54,7 @@ The [wheel odometry benchmark](experiments/wheel_odometry/README.md) compares `/
 
 The simulated MPU6050 sits at the axle midpoint with axes aligned to `base_link`. The IMU is sampled at 100 Hz with Gaussian gyro and accelerometer noise. Keep the robot still for the first second to establish the forward acceleration baseline, which includes the gravity projection from the chassis' resting pitch. Custom worlds used with `world_file:=...` need the `gz-sim-imu-system` plugin from the stock world.
 
-The planar EKF publishes `/odometry/filtered` and owns `odom → base_link`. It fuses wheel forward speed, a soft zero lateral speed constraint, and gyro yaw rate. The raw wheel pose and yaw rate remain available on `/odom`. The slip monitor reports on `/diagnostics` and leaves wheel speed in the estimator. A mismatch can show up as the wheels spin up or stop. Once the wheels spin at constant speed, near-zero acceleration can describe either a stationary chassis or one moving at constant speed.
+The planar EKF publishes `/odometry/filtered` and owns `odom → base_link`. It fuses forward speed, a soft zero lateral speed constraint, and gyro yaw rate. The raw wheel pose and twist remain available on `/odom`. The IMU slip monitor reports on `/diagnostics`. Once the wheels spin at constant speed, near-zero acceleration can describe either a stationary chassis or one moving at constant speed.
 
 ```bash
 ros2 topic echo /imu/data_raw --once
@@ -63,13 +63,21 @@ ros2 topic echo /diagnostics
 
 See the benchmark for the simulation tuning, thresholds, and how to repeat the [wheel-only and fused comparison](experiments/wheel_odometry/README.md#imu-fusion).
 
+## Visual motion diagnostics and EKF fusion
+
+The simulation starts `visual_motion_monitor` by default. It tracks Shi–Tomasi corners with pyramidal Lucas–Kanade optical flow and compares their displacement with wheel and gyro samples over the same image interval. Compare the `Localization: Visual motion` status on `/diagnostics` with the IMU slip warnings. The `camera_state` field reports `moving`, `stationary`, or `unknown`. The status reports likely wheel slip when the camera and gyro are quiet while the wheels report motion, or possible unmeasured motion when the camera sees movement while both other sensors are quiet. Pivots reported by the gyro count as motion.
+
+The fixed-camera simulation enables visual EKF fusion by default. The monitor passes wheel twist through to the EKF and substitutes a zero forward-speed measurement with finite covariance when fresh images and the gyro confirm sustained wheel spin. Camera motion, ambiguous flow, and stale camera or gyro data release the constraint. A pivot continues to use the gyro for yaw. Slow translation toward distant features can produce `unknown` and retain wheel speed. Settings are in [`localization.yaml`](src/mapping_bot_bringup/config/localization.yaml).
+
+Pass `visual_ekf_fusion:=false` to run camera diagnostics with the raw wheel EKF. `fixed_camera:=false` or `visual_motion_monitor:=false` also selects raw wheel fusion. See the [paired Gazebo benchmark](experiments/wheel_odometry/README.md#compare-the-camera-assisted-ekf) for results and reproduction commands. Physical deployment requires synchronized wheel odometry, IMU, and camera streams plus ground-truth validation.
+
 ## View and aim the camera in simulation
 
 RViz opens the **XIAO Sense Camera** panel with the live Gazebo feed from the lens on the pitch stage. The simulation of the Seeed XIAO ESP32-S3 Sense uses 640 × 480 RGB at 15 Hz of simulation time and an estimated 65° horizontal field of view. [Seeed camera documentation](https://wiki.seeedstudio.com/xiao_esp32s3_camera_usage/)
 
 The ROS bridge publishes frames on `/camera/image_raw` and simulated pinhole intrinsics on `/camera/camera_info`, both in `camera_optical_frame`.
 
-Once `camera_position_controller` is active, send `[yaw, pitch]` in radians from a second terminal with the workspace sourced. Positive yaw looks left and positive pitch looks down. The simulated limits are ±π/2 for yaw and ±π/4 for pitch.
+To aim the simulated camera, launch with `fixed_camera:=false` to start `camera_position_controller`. Send `[yaw, pitch]` in radians from a second terminal with the workspace sourced. Positive yaw looks left and positive pitch looks down. The simulated limits are ±π/2 for yaw and ±π/4 for pitch.
 
 ```bash
 # Look left and down.

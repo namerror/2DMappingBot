@@ -18,9 +18,12 @@ Use the [Gazebo wheel odometry benchmark](../ros2_ws/experiments/wheel_odometry/
 - [ ] Publish timestamped MPU6050 gyro data in ROS 2. Verify axis alignment, estimate stationary bias, and measure sensor uncertainty.
 - [ ] Carry the planar EKF and slip diagnostics over to the physical robot. Retune covariances and thresholds on logged runs with calibrated IMU bias and axis alignment.
 
-### Camera-based position correction
+### Camera motion diagnostics and position correction
 
+- [x] Compare sparse visual motion against wheel speed and gyro yaw rate in simulation. Use a fixed camera pose for the comparison and report disagreements on `/diagnostics`. [Run the visual motion monitor](../ros2_ws/README.md#visual-motion-diagnostics-and-ekf-fusion).
+- [x] Compare the camera-assisted and baseline EKFs on the same Gazebo runs. Enable the forward-speed constraint for the fixed-camera simulation. [Paired benchmark](../ros2_ws/experiments/wheel_odometry/README.md#compare-the-camera-assisted-ekf).
 - [ ] Bring up the physical XIAO ESP32-S3 Sense camera feed, secure the pan and tilt at a fixed pose for the first tests, and calibrate the camera intrinsics and camera-to-base transform.
+- [ ] Measure false stationary detections and detection delay on the physical robot during slow forward motion, pivots, stops, and sustained wheel spin. Use independent ground truth to validate the visual forward-speed constraint before enabling it on hardware.
 - [ ] Place AprilTags at surveyed locations in the test maze. Use detections to correct the map pose while wheel and gyro odometry carry the robot between sightings.
 - [ ] If the maze needs to run without markers, evaluate visual SLAM with loop closure on its wall textures and lighting. Evaluate 2D lidar and SLAM Toolbox if visual tracking is unreliable.
 
@@ -29,8 +32,11 @@ Use the [Gazebo wheel odometry benchmark](../ros2_ws/experiments/wheel_odometry/
 - [ ] If forward slip still limits accuracy, compare drive wheel odometry with a dedicated spring-loaded passive tracking wheel. Consider two perpendicular tracking wheels plus the gyro if lateral motion also needs to be measured.
 - [ ] If reusing the rear caster, measure both wheel rotation and swivel angle. Account for the caster's offset from the drive axle, and test for scrub and delayed swivel during pivots and reversals.
 
-### Depth Camera
-- [ ] Start with Depth Anything v2 to do a depth estimation using purely camera images. 
+### RGB-D odometry with RTAB-Map
+
+- [ ] Evaluate the indoor metric checkpoint of Depth Anything V2 on the fixed camera feed. Compare predicted depth with measured ranges in the maze and check frame-to-frame scale consistency. [Depth Anything V2 metric depth](https://github.com/DepthAnything/Depth-Anything-V2/tree/main/metric_depth)
+- [ ] Register the inferred metric depth image to the RGB image, preserve the image capture timestamp, and publish both with the matching `CameraInfo`. Feed them to RTAB-Map's `rgbd_odometry` node and compare the resulting relative pose with Gazebo or overhead-camera ground truth. Use a simulated or measured RGB-D stream as a reference for the inferred-depth experiment. [RTAB-Map ROS 2 odometry](https://github.com/introlab/rtabmap_ros/tree/ros2/rtabmap_odom)
+- [ ] If the odometry is reliable, evaluate fusing its planar motion into `robot_localization` with validated covariance and tracking-loss handling. Keep the EKF as the publisher of `odom → base_link`, and evaluate loop closure separately for map pose correction.
 
 ### Localization validation
 

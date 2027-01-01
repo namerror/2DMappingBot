@@ -21,5 +21,6 @@ add_custom_command(OUTPUT workshop.sdf
 add_custom_target(workshop ALL DEPENDS workshop.sdf)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/workshop.sdf DESTINATION share/${PROJECT_NAME}/worlds)
 install(DIRECTORY config launch worlds DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/imu_slip_monitor DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/imu_slip_monitor scripts/visual_motion_monitor DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/motion_samples.py DESTINATION lib/${PROJECT_NAME})
 ament_package()

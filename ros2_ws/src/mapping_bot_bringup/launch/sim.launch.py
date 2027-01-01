@@ -20,6 +20,18 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument(
+            'fixed_camera', default_value='true', choices=['true', 'false'],
+            description='Fix the camera mount in its forward-facing pose.',
+        ),
+        DeclareLaunchArgument(
+            'visual_motion_monitor', default_value='true', choices=['true', 'false'],
+            description='Compare camera motion against wheel odometry and the gyro.',
+        ),
+        DeclareLaunchArgument(
+            'visual_ekf_fusion', default_value='true', choices=['true', 'false'],
+            description='Use confirmed visual stationarity to condition EKF forward speed.',
+        ),
+        DeclareLaunchArgument(
             'world_file', default_value=str(default_world),
             description='SDF world file. The world must be named flat.',
         ),
@@ -39,10 +51,15 @@ def launch_simulation(context):
     bringup = Path(get_package_share_directory('mapping_bot_bringup'))
     description = Path(get_package_share_directory('mapping_bot_description'))
     gazebo = Path(get_package_share_directory('ros_gz_sim'))
+    fixed_camera = LaunchConfiguration('fixed_camera').perform(context)
+    visual_fusion = (LaunchConfiguration('visual_ekf_fusion').perform(context) == 'true'
+                     and LaunchConfiguration('visual_motion_monitor').perform(context) == 'true'
+                     and fixed_camera == 'true')
     model = xacro.process_file(
         str(description / 'urdf' / 'mapping_bot.urdf.xacro'),
         mappings={
             'sim': 'true',
+            'fixed_camera': fixed_camera,
             'controllers_file': str(bringup / 'config' / 'controllers.yaml'),
             'left_encoder_counts_per_rev': LaunchConfiguration('left_encoder_counts_per_rev').perform(context),
             'right_encoder_counts_per_rev': LaunchConfiguration('right_encoder_counts_per_rev').perform(context),
@@ -59,11 +76,14 @@ def launch_simulation(context):
         ],
         output='screen',
     )
+    controller_names = ['joint_state_broadcaster', 'diff_drive_controller']
+    if fixed_camera == 'false':
+        controller_names.append('camera_position_controller')
     controllers = Node(
         package='controller_manager',
         executable='spawner',
         arguments=[
-            'joint_state_broadcaster', 'diff_drive_controller', 'camera_position_controller',
+            *controller_names,
             '--controller-manager-timeout', '30', '--switch-timeout', '10',
         ],
         output='screen',
@@ -118,10 +138,21 @@ def launch_simulation(context):
             output='screen',
         ),
         Node(
+            package='mapping_bot_bringup',
+            executable='visual_motion_monitor',
+            parameters=[clock, str(bringup / 'config' / 'localization.yaml'),
+                        {'check_camera_joints': fixed_camera == 'false',
+                         'condition_wheel_twist': visual_fusion}],
+            condition=IfCondition(LaunchConfiguration('visual_motion_monitor')),
+            respawn=visual_fusion,
+            output='screen',
+        ),
+        Node(
             package='robot_localization',
             executable='ekf_node',
             name='ekf_filter_node',
             parameters=[clock, str(bringup / 'config' / 'localization.yaml')],
+            remappings=[('/odom', '/odom/visual_conditioned')] if visual_fusion else [],
             output='screen',
         ),
         spawn,

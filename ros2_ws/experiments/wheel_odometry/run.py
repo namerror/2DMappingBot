@@ -12,11 +12,12 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
 import rclpy
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from geometry_msgs.msg import TwistStamped
@@ -38,6 +39,8 @@ SCENARIOS = {
                   (0.5, 0.0, 0.0), (1.5, 0.16, 1.4), (1.5, -0.16, -1.4),
                   (1.5, 0.0, 1.8), (1.5, 0.0, -1.8)],
 }
+DEFAULT_SCENARIOS = tuple(SCENARIOS)
+SCENARIOS['crawl'] = [(6.0, 0.035, 0.0)]
 SURFACES = {'stock': None, 'mu_0.10': 0.10, 'mu_0.01': 0.01, 'mu_0.00': 0.0}
 SETTLE = 1.0
 COMMAND_PERIOD = 0.04
@@ -62,12 +65,12 @@ def process(command, **options):
                 child.wait()
 
 
-def write_world(path, friction):
+def write_world(path, friction, render_camera=False):
     source = Path(get_package_share_directory('mapping_bot_bringup')) / 'worlds' / 'flat.sdf'
     tree = ET.parse(source)
     world = tree.find('world')
-    # This benchmark never uses camera data. Skip the rendering system in all trials.
-    world.remove(world.find("plugin[@filename='gz-sim-sensors-system']"))
+    if not render_camera:
+        world.remove(world.find("plugin[@filename='gz-sim-sensors-system']"))
     if friction is not None:
         ground = world.find("model[@name='ground']/link/collision")
         ode = ET.SubElement(ET.SubElement(ET.SubElement(ground, 'surface'), 'friction'), 'ode')
@@ -106,26 +109,41 @@ def ros_node():
         rclpy.try_shutdown()
 
 
-def drive(segments, simulator, truth, counts, fusion):
+def drive(segments, simulator, truth, counts, fusion, visual=False):
     odom = []
     filtered = []
     slip = []
+    visual_pose = []
+    visual_status = []
+    raw_speed = {}
+    conditioned_speed = {}
     wheel_angles = []
     with ros_node() as node:
-        def record_pose(message, samples):
+        def record_pose(message, samples, speeds=None):
             if (message.header.frame_id, message.child_frame_id) != ('odom', 'base_link'):
                 return
             t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
             p, q = message.pose.pose.position, message.pose.pose.orientation
             samples.append((t, p.x, p.y, yaw(q.x, q.y, q.z, q.w)))
+            if speeds is not None:
+                speeds[t] = message.twist.twist.linear.x
+
+        def record_conditioned(message):
+            t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
+            conditioned_speed[t] = message.twist.twist.linear.x
 
         def record_slip(message):
             statuses = {status.name: status for status in message.status}
+            t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
+            camera = statuses.get('Localization: Visual motion')
+            if visual and camera is not None:
+                values = {item.key: item.value for item in camera.values}
+                visual_status.append((t, values['camera_state'], values.get('forward_constraint'),
+                                      values.get('p90_flow_px_s'), camera.message))
             turn = statuses.get('Localization: Turn slip')
             longitudinal = statuses.get('Localization: Longitudinal slip')
             if turn is None or longitudinal is None or not turn.values or not longitudinal.values:
                 return
-            t = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
             slip.append((t, float(turn.values[0].value), turn.level == DiagnosticStatus.WARN,
                          float(longitudinal.values[0].value),
                          longitudinal.level == DiagnosticStatus.WARN))
@@ -135,15 +153,22 @@ def drive(segments, simulator, truth, counts, fusion):
                 if name in message.name:
                     wheel_angles.append(message.position[message.name.index(name)])
 
-        node.create_subscription(Odometry, '/odom', lambda msg: record_pose(msg, odom),
+        node.create_subscription(Odometry, '/odom',
+                                 lambda msg: record_pose(msg, odom, raw_speed if visual else None),
                                  qos_profile_sensor_data)
         node.create_subscription(JointState, '/joint_states', on_joints, qos_profile_sensor_data)
         if fusion:
-            node.create_subscription(Odometry, '/odometry/filtered',
+            filtered_topic = '/odometry/benchmark_baseline' if visual else '/odometry/filtered'
+            node.create_subscription(Odometry, filtered_topic,
                                      lambda msg: record_pose(msg, filtered), qos_profile_sensor_data)
             node.create_subscription(DiagnosticArray, '/diagnostics', record_slip, 10)
+        if visual:
+            node.create_subscription(Odometry, '/odometry/filtered',
+                                     lambda msg: record_pose(msg, visual_pose), qos_profile_sensor_data)
+            node.create_subscription(Odometry, '/odom/visual_conditioned', record_conditioned,
+                                     qos_profile_sensor_data)
         commands = node.create_publisher(TwistStamped, '/cmd_vel', 10)
-        deadline = time.monotonic() + 100
+        deadline = time.monotonic() + (240 if visual else 100)
         start = None
         next_command = None
         command_times = []
@@ -154,19 +179,25 @@ def drive(segments, simulator, truth, counts, fusion):
             t = now.nanoseconds * 1e-9
             if start is None:
                 ready = t > 0 and odom and truth and wheel_angles and commands.get_subscription_count()
-                if ready and (not fusion or (filtered and slip)):
+                if ready and (not fusion or (filtered and slip)) and (not visual or visual_pose):
                     start = t + 1.0
                     next_command = start
                 continue
             elapsed = t - start
-            if elapsed >= segment_ends[-1] + SETTLE + 0.2:
+            duration = segment_ends[-1] + SETTLE
+            if elapsed >= duration + 0.2:
                 if len(command_times) < 2 or max(np.diff(command_times)) > 0.15:
                     raise RuntimeError('Command stream had a gap over 150 ms of simulation time')
                 if counts:
                     ticks = np.asarray(wheel_angles) * counts / (2 * math.pi)
                     if np.max(np.abs(ticks - np.rint(ticks))) > 1e-6:
                         raise RuntimeError('Joint positions were off the requested encoder grid')
-                return start, segment_ends[-1] + SETTLE, odom, filtered, slip
+                paired = [(stamp - start, raw_speed[stamp], speed)
+                          for stamp, speed in sorted(conditioned_speed.items())
+                          if stamp in raw_speed and start <= stamp <= start + duration]
+                status = [(stamp - start, *values) for stamp, *values in visual_status
+                          if start - 0.25 <= stamp <= start + duration]
+                return start, duration, odom, filtered, slip, visual_pose, paired, status
             if t >= next_command:
                 index = np.searchsorted(segment_ends, elapsed, side='right')
                 _, linear, angular = segments[index] if index < len(segments) else (0.0, 0.0, 0.0)
@@ -211,12 +242,28 @@ def align(start, duration, odom_samples, truth_samples):
     return t - start, relative_pose(odom[:, 1:]), relative_pose(reference), truth_gap
 
 
-def run_trial(world, directory, scenario, counts, fusion):
+def launch_baseline(directory, launch_log):
+    source = Path(get_package_share_directory('mapping_bot_bringup')) / 'config' / 'localization.yaml'
+    params = yaml.safe_load(source.read_text())['ekf_filter_node']['ros__parameters']
+    params.update(use_sim_time=True, publish_tf=False)
+    path = directory / 'baseline.yaml'
+    path.write_text(yaml.safe_dump({'benchmark_baseline': {'ros__parameters': params}}))
+    return process([
+        'ros2', 'run', 'robot_localization', 'ekf_node', '--ros-args',
+        '-r', '__node:=benchmark_baseline', '-r', '/odometry/filtered:=/odometry/benchmark_baseline',
+        '--params-file', str(path),
+    ], stdout=launch_log, stderr=subprocess.STDOUT)
+
+
+def run_trial(world, directory, scenario, counts, fusion, visual=False):
     directory.mkdir(parents=True, exist_ok=True)
     truth = []
     launch = [
         'ros2', 'launch', 'mapping_bot_bringup', 'sim.launch.py',
-        'gui:=false', 'rviz:=false', f'world_file:={world}',
+        'gui:=false', 'rviz:=false',
+        *(f'{name}:={str(visual).lower()}' for name in
+          ('fixed_camera', 'visual_motion_monitor', 'visual_ekf_fusion')),
+        f'world_file:={world}',
         f'left_encoder_counts_per_rev:={counts}', f'right_encoder_counts_per_rev:={counts}',
     ]
     with (directory / 'launch.log').open('w') as launch_log, (
@@ -224,19 +271,23 @@ def run_trial(world, directory, scenario, counts, fusion):
     ).open('w') as truth_log, process(launch, stdout=launch_log, stderr=subprocess.STDOUT) as sim:
         command = ['stdbuf', '-oL', 'gz', 'topic', '-e', '--json-output',
                    '-t', '/world/flat/dynamic_pose/info']
-        with process(command, stdout=subprocess.PIPE, stderr=truth_log, text=True) as echo:
+        baseline = launch_baseline(directory, launch_log) if visual else nullcontext()
+        with baseline, process(command, stdout=subprocess.PIPE, stderr=truth_log, text=True) as echo:
             reader = threading.Thread(target=collect_truth, args=(echo.stdout, truth), daemon=True)
             reader.start()
             try:
-                start, duration, odom, filtered, slip = drive(SCENARIOS[scenario], sim, truth, counts, fusion)
+                start, duration, odom, filtered, slip, visual_pose, paired, status = drive(
+                    SCENARIOS[scenario], sim, truth, counts, fusion, visual)
                 reference = truth.copy()
                 wheel = align(start, duration, odom, reference)
                 if not fusion:
-                    return wheel, None, None
+                    return wheel, None, None, None, None, None
                 comparison = align(start, duration, filtered, reference)
                 slip = np.asarray(slip)
                 slip[:, 0] -= start
-                return wheel, comparison, slip[(slip[:, 0] >= -0.25) & (slip[:, 0] <= duration)]
+                visual_comparison = align(start, duration, visual_pose, reference) if visual else None
+                return (wheel, comparison, slip[(slip[:, 0] >= -0.25) & (slip[:, 0] <= duration)],
+                        visual_comparison, paired, status)
             finally:
                 # Stop the producer before joining the consumer.
                 if echo.poll() is None:
@@ -270,7 +321,7 @@ def save_pose(directory, aligned):
     return metrics
 
 
-def save_trial(directory, aligned, filtered, slip):
+def save_trial(directory, aligned, filtered, slip, visual, paired, status, *, world_name, camera_off):
     metrics = save_pose(directory, aligned)
     if filtered is not None:
         if (len(slip) < 2 or slip[0, 0] > -0.16 or slip[-1, 0] < aligned[0][-1] - 0.12
@@ -289,6 +340,24 @@ def save_trial(directory, aligned, filtered, slip):
             'peak_longitudinal_residual_m_s': np.max(np.abs(slip[:, 3])),
             'longitudinal_warning_samples': int(slip[:, 4].sum()),
         }
+    if visual is not None:
+        times = [row[0] for row in paired]
+        if (len(times) < 2 or times[0] > 0.12 or times[-1] < aligned[0][-1] - 0.12
+                or max(np.diff(times)) > 0.12):
+            raise RuntimeError('Paired wheel inputs did not cover the trial')
+        metrics['visual'] = save_pose(directory / 'visual', visual)
+        with (directory / 'wheel_twists.csv').open('w', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(('sim_s', 'wheel_forward_m_s', 'conditioned_forward_m_s'))
+            writer.writerows(paired)
+        with (directory / 'visual_status.csv').open('w', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(('sim_s', 'camera_state', 'forward_constraint', 'p90_flow_px_s', 'message'))
+            writer.writerows(status)
+        corrected = [t for t, raw, conditioned in paired if raw != conditioned]
+        metrics['visual']['corrected_wheel_samples'] = len(corrected)
+        metrics['visual']['first_correction_s'] = corrected[0] if corrected else None
+        metrics.update(world=world_name, camera_off=camera_off)
     pending = directory / 'metrics.tmp'
     pending.write_text(json.dumps(metrics, indent=2) + '\n')
     pending.replace(directory / 'metrics.json')
@@ -305,11 +374,21 @@ def main():
     parser.add_argument('--resume', action='store_true', help='Skip trials with saved metrics')
     parser.add_argument('--fusion', action='store_true',
                         help='Record filtered odometry and slip diagnostics alongside wheel odometry')
+    parser.add_argument('--visual-fusion', action='store_true',
+                        help='Run the visual EKF and baseline EKF on the same sensor samples')
+    parser.add_argument('--camera-off', action='store_true',
+                        help='Omit camera frames from a flat-world visual-fusion trial')
+    parser.add_argument('--world', choices=('flat', 'workshop'), default='flat')
     parser.add_argument('--domain', type=int, required=True,
                         help='Unused ROS_DOMAIN_ID for isolating benchmark traffic')
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error('--repeat must be positive')
+    if args.camera_off and (not args.visual_fusion or args.world != 'flat'):
+        parser.error('--camera-off requires --visual-fusion on the flat world')
+    if args.world == 'workshop' and (not args.visual_fusion or args.surface != 'stock'):
+        parser.error('Workshop trials require --visual-fusion and --surface stock')
+    fusion = args.fusion or args.visual_fusion
 
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -319,10 +398,13 @@ def main():
     os.environ['ROS_DOMAIN_ID'] = str(args.domain)
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
     os.environ['ROS_LOG_DIR'] = str(output / 'ros_logs')
-    scenarios = args.scenario or SCENARIOS
+    scenarios = args.scenario or DEFAULT_SCENARIOS
     with tempfile.TemporaryDirectory(prefix='mapping-bot-odometry-') as temp:
-        world = Path(temp) / 'flat.sdf'
-        write_world(world, SURFACES[args.surface])
+        if args.world == 'workshop':
+            world = Path(get_package_share_directory('mapping_bot_bringup')) / 'worlds' / 'workshop.sdf'
+        else:
+            world = Path(temp) / 'flat.sdf'
+            write_world(world, SURFACES[args.surface], args.visual_fusion and not args.camera_off)
         for trial in range(1, args.repeat + 1):
             for scenario in scenarios:
                 os.environ['GZ_PARTITION'] = f'mapping_bot_odom_{os.getpid()}_{trial}_{scenario}'
@@ -330,16 +412,26 @@ def main():
                 directory = output / run_id
                 saved = directory / 'metrics.json'
                 if saved.exists():
-                    if args.resume and args.fusion == ('filtered' in json.loads(saved.read_text())):
+                    previous = json.loads(saved.read_text())
+                    if (args.resume and fusion == ('filtered' in previous)
+                            and args.visual_fusion == ('visual' in previous)
+                            and (not args.visual_fusion or previous.get('world') == args.world
+                                 and previous.get('camera_off') == args.camera_off)):
                         continue
                     raise FileExistsError(f'Results already exist in {directory}')
-                metrics = save_trial(directory, *run_trial(world, directory, scenario, args.counts, args.fusion))
+                metrics = save_trial(directory, *run_trial(world, directory, scenario, args.counts,
+                                                           fusion, args.visual_fusion),
+                                     world_name=args.world, camera_off=args.camera_off)
                 summary = (f'{run_id}  wheels RMSE {metrics["pos_rmse_m"]:.4f} m  '
                            f'final yaw error {metrics["yaw_final_deg"]:+.2f} deg')
-                if args.fusion:
+                if fusion:
                     filtered = metrics['filtered']
                     summary += (f'  |  EKF RMSE {filtered["pos_rmse_m"]:.4f} m  '
                                 f'final yaw error {filtered["yaw_final_deg"]:+.2f} deg')
+                if args.visual_fusion:
+                    visual = metrics['visual']
+                    summary += (f'  |  visual EKF RMSE {visual["pos_rmse_m"]:.4f} m  '
+                                f'corrected {visual["corrected_wheel_samples"]} wheel samples')
                 print(summary, flush=True)
 
 

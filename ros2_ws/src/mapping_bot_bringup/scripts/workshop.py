@@ -141,7 +141,7 @@ def shell():
         part(x, 0, 3.16, .16, 7, .24, steel)
         part(x, 0, 3.04, .24, 7, .035, zinc)
     for y in (-2.03, 2.03):
-        part(0, y, 2.85, 9, 0, .12, orange, pitch=1.5708)
+        part(0, y, 2.85, .12, 0, 9, orange, pitch=1.5708)
         for x in (-4, -1, 2, 4):
             part(x, y, 2.85, .15, 0, .08, steel, pitch=1.5708)
             part(x, y, 3.07, .028, 0, .38, steel)

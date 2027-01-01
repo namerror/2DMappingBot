@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Compare fixed-camera image motion with wheel and gyro motion."""
+
+from collections import deque
+from math import isfinite
+
+import cv2
+import numpy as np
+import rclpy
+from cv_bridge import CvBridge, CvBridgeError
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image, Imu, JointState
+
+from motion_samples import integral, stamp_seconds, window
+
+CAMERA_JOINTS = ('camera_yaw_joint', 'camera_pitch_joint')
+
+
+def append_sample(samples, stamp, *values):
+    if not all(map(isfinite, values)):
+        return
+    if samples and stamp <= samples[-1][0]:
+        if stamp == samples[-1][0]:
+            return
+        samples.clear()
+    samples.append((stamp, *values))
+
+
+def track_motion(reference, image):
+    """Return displacement magnitudes and spatial coverage of consistent tracks."""
+    corners = cv2.goodFeaturesToTrack(reference, maxCorners=160, qualityLevel=0.01,
+                                      minDistance=8)
+    if corners is None:
+        return np.empty(0), 0
+    current, tracked, _ = cv2.calcOpticalFlowPyrLK(reference, image, corners, None)
+    if current is None:
+        return np.empty(0), 0
+    p0 = corners[tracked.ravel() == 1]
+    p1 = current[tracked.ravel() == 1]
+    if not len(p0):
+        return np.empty(0), 0
+    returned, tracked, _ = cv2.calcOpticalFlowPyrLK(image, reference, p1, None)
+    if returned is None:
+        return np.empty(0), 0
+    height, width = image.shape
+    valid = ((tracked.ravel() == 1)
+             & (np.linalg.norm((returned - p0)[:, 0], axis=1) <= 0.75)
+             & (p1[:, 0, 0] >= 0) & (p1[:, 0, 0] < width)
+             & (p1[:, 0, 1] >= 0) & (p1[:, 0, 1] < height))
+    points = p0[valid, 0]
+    if not len(points):
+        return np.empty(0), 0
+    cells = (points * (3 / width, 3 / height)).astype(int)
+    coverage = len(np.unique(cells, axis=0))
+    displacement = np.linalg.norm(p1[valid, 0] - points, axis=1)
+    return displacement, coverage
+
+
+class VisualMotionMonitor(Node):
+    def __init__(self):
+        super().__init__('visual_motion_monitor')
+        self.reference_age = self.declare_parameter('reference_age_s', 0.24).value
+        self.max_frame_gap = self.declare_parameter('max_frame_gap_s', 0.27).value
+        self.stationary_hold = self.declare_parameter('stationary_hold_s', 0.20).value
+        self.stop_flow = self.declare_parameter('stationary_flow_px_s', 1.0).value
+        self.move_flow = self.declare_parameter('moving_flow_px_s', 4.0).value
+        self.min_tracks = self.declare_parameter('minimum_tracks', 12).value
+        self.min_cells = self.declare_parameter('minimum_occupied_cells', 3).value
+        self.wheel_delay = self.declare_parameter('wheel_twist_delay_s', 0.04).value
+        self.wheel_speed = self.declare_parameter('wheel_motion_m_s', 0.025).value
+        self.yaw_rate = self.declare_parameter('yaw_motion_rad_s', 0.05).value
+        self.check_mount = self.declare_parameter('check_camera_joints', True).value
+        self.mount_tolerance = self.declare_parameter('camera_joint_motion_rad', 0.003).value
+        self.use_constraint = self.declare_parameter('condition_wheel_twist', False).value
+        self.constraint_flow = self.declare_parameter('constraint_flow_px_s', 0.40).value
+        self.constraint_hold = self.declare_parameter('constraint_hold_s', 0.20).value
+        self.constraint_age = self.declare_parameter('constraint_max_age_s', 0.20).value
+        self.constraint_variance = self.declare_parameter('zero_forward_variance', 0.0004).value
+        if not (0 < self.stop_flow < self.move_flow and self.reference_age > 0
+                and self.max_frame_gap > 0 and self.stationary_hold >= 0
+                and 0 < self.min_tracks <= 160 and 1 <= self.min_cells <= 9
+                and self.wheel_delay >= 0 and self.wheel_speed > 0 and self.yaw_rate > 0
+                and self.mount_tolerance > 0):
+            raise ValueError('Invalid visual motion thresholds')
+
+        self.wheels = deque(maxlen=256)
+        self.imu = deque(maxlen=512)
+        self.mount = deque(maxlen=256)
+        self.images = deque(maxlen=8)
+        self.frames = deque()
+        self.last_image = None
+        self.last_stale_report = None
+        self.stationary_since = None
+        self.slip_since = None
+        self.slip_stamp = None
+        self.bridge = CvBridge()
+        self.diagnostics = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
+        if self.use_constraint:
+            if not (0 < self.constraint_flow <= self.stop_flow and self.constraint_hold > 0
+                    and self.constraint_age > 0 and self.constraint_variance > 0):
+                raise ValueError('Invalid visual zero-speed constraint parameters')
+            self.conditioned_wheels = self.create_publisher(
+                Odometry, '/odom/visual_conditioned', qos_profile_sensor_data)
+        self.create_subscription(Image, '/camera/image_raw', self.on_image, qos_profile_sensor_data)
+        self.create_subscription(Odometry, '/odom', self.on_wheels, qos_profile_sensor_data)
+        self.create_subscription(Imu, '/imu/data_raw', self.on_imu, qos_profile_sensor_data)
+        if self.check_mount:
+            self.create_subscription(JointState, '/joint_states', self.on_joints,
+                                     qos_profile_sensor_data)
+        self.create_timer(0.05, self.process_images)
+
+    def on_wheels(self, message):
+        t = stamp_seconds(message)
+        twist = message.twist.twist
+        if message.child_frame_id == 'base_link':
+            measurement_time = t - self.wheel_delay
+            if self.wheels and measurement_time < self.wheels[-1][0]:
+                self.slip_since = self.slip_stamp = None
+            append_sample(self.wheels, measurement_time,
+                          abs(twist.linear.x), abs(twist.angular.z))
+            if (self.constraint_confirmed()
+                    and 0 <= t - self.slip_stamp <= self.constraint_age
+                    and self.imu and abs(t - self.imu[-1][0]) <= 0.06
+                    and self.imu[-1][1] < self.yaw_rate
+                    and isfinite(twist.linear.x) and abs(twist.linear.x) >= self.wheel_speed):
+                twist.linear.x = 0.0
+                # Camera-derived forward speed is independent of the other wheel axes.
+                covariance = message.twist.covariance
+                for axis in range(1, 6):
+                    covariance[axis] = covariance[6 * axis] = 0.0
+                covariance[0] = self.constraint_variance
+        if self.use_constraint:
+            self.conditioned_wheels.publish(message)
+
+    def constraint_confirmed(self):
+        return (self.use_constraint and self.slip_stamp is not None
+                and self.slip_stamp - self.slip_since >= self.constraint_hold)
+
+    def on_imu(self, message):
+        if message.header.frame_id == 'base_link':
+            append_sample(self.imu, stamp_seconds(message), abs(message.angular_velocity.z))
+
+    def on_joints(self, message):
+        positions = dict(zip(message.name, message.position))
+        if all(name in positions for name in CAMERA_JOINTS):
+            append_sample(self.mount, stamp_seconds(message),
+                          *(positions[name] for name in CAMERA_JOINTS))
+
+    def on_image(self, message):
+        t = stamp_seconds(message)
+        if self.last_image is not None:
+            if t == self.last_image:
+                return
+            if t < self.last_image:
+                self.images.clear()
+                self.frames.clear()
+                self.stationary_since = None
+                self.slip_since = self.slip_stamp = None
+        self.last_image = t
+        self.images.append((t, message))
+
+    def process_images(self):
+        now = self.get_clock().now()
+        now_s = now.nanoseconds * 1e-9
+        if (self.last_image is None
+                or not -self.max_frame_gap <= now_s - self.last_image <= 2 * self.max_frame_gap):
+            self.images.clear()
+            self.frames.clear()
+            if (self.last_stale_report is None
+                    or not 0 <= now_s - self.last_stale_report < 1.0):
+                self.report(now.to_msg(), 'Camera frames unavailable or stale')
+                self.last_stale_report = now_s
+            return
+
+        # Give the delayed wheel twist and the other streams time to bracket the image.
+        streams = (self.wheels, self.imu, self.mount) if self.check_mount else (self.wheels, self.imu)
+        while self.images:
+            t, message = self.images[0]
+            if t > now_s:
+                break
+            if now_s - t < self.wheel_delay + 0.08:
+                if any(not samples or samples[-1][0] < t for samples in streams):
+                    break
+            self.images.popleft()
+            if now_s - t <= 2 * self.max_frame_gap:
+                self.evaluate(t, message)
+
+    def evaluate(self, end, message):
+        stamp = message.header.stamp
+        try:
+            image = self.bridge.imgmsg_to_cv2(message, desired_encoding='mono8')
+            if not image.size:
+                raise ValueError('Empty camera frame')
+        except (CvBridgeError, cv2.error, ValueError):
+            self.frames.clear()
+            self.report(stamp, 'Cannot convert camera frame to grayscale')
+            return
+        if self.frames:
+            last_time, last_image = self.frames[-1]
+            if end - last_time > self.max_frame_gap or last_image.shape != image.shape:
+                self.frames.clear()
+                self.stationary_since = None
+        self.frames.append((end, image))
+        while len(self.frames) > 1 and end - self.frames[1][0] >= self.reference_age:
+            self.frames.popleft()
+        start, reference = self.frames[0]
+        if end - start < self.reference_age:
+            self.report(stamp, 'Waiting for image history')
+            return
+
+        if self.check_mount:
+            mount = window(self.mount, start, end, 0.12)
+            if not mount:
+                self.report(stamp, 'Waiting for synchronized camera joint states')
+                return
+            if np.max(np.ptp(np.asarray(mount)[:, 1:], axis=0)) > self.mount_tolerance:
+                self.report(stamp, 'Camera mount moving')
+                return
+
+        try:
+            displacements, coverage = track_motion(reference, image)
+        except cv2.error:
+            self.report(stamp, 'Optical flow could not track camera frames')
+            return
+        count = len(displacements)
+        data = {'tracks': count, 'occupied_cells': coverage, 'frame_interval_s': end - start}
+        if count < self.min_tracks or coverage < self.min_cells:
+            self.report(stamp, 'Insufficient visual tracks or image coverage', data=data)
+            return
+        flow, upper_flow = np.percentile(displacements, [50, 90]) / (end - start)
+        data['median_flow_px_s'] = flow
+        data['p90_flow_px_s'] = upper_flow
+        if flow >= self.move_flow:
+            state = 'moving'
+        elif flow > self.stop_flow:
+            self.report(stamp, 'Image motion between stationary and moving thresholds', data=data)
+            return
+        else:
+            if self.stationary_since is None:
+                self.stationary_since = end
+            if end - self.stationary_since < self.stationary_hold:
+                self.report(stamp, 'Confirming visual stationarity', data=data, keep_hold=True)
+                return
+            state = 'stationary'
+
+        wheels = window(self.wheels, start, end, 0.12)
+        gyro = window(self.imu, start, end, 0.04)
+        if not wheels or not gyro:
+            self.report(stamp, 'Waiting for synchronized wheel and gyro data', state, data,
+                        DiagnosticStatus.STALE)
+            return
+        forward, wheel_yaw = (integral(wheels, column) / (end - start) for column in (1, 2))
+        gyro_yaw = integral(gyro, 1) / (end - start)
+        data.update(wheel_speed_m_s=forward, wheel_yaw_rad_s=wheel_yaw, gyro_yaw_rad_s=gyro_yaw)
+        warning = None
+        if state == 'stationary':
+            if gyro_yaw >= self.yaw_rate:
+                warning = 'Camera stationary while gyro reports rotation'
+            elif forward >= self.wheel_speed or wheel_yaw >= self.yaw_rate:
+                warning = 'Possible wheel slip: wheels moving while camera and gyro are quiet'
+        elif forward < self.wheel_speed and max(wheel_yaw, gyro_yaw) < self.yaw_rate:
+            warning = 'Camera sees motion while wheels and gyro are quiet'
+        constraint_candidate = (state == 'stationary' and upper_flow <= self.constraint_flow
+                                and forward >= self.wheel_speed and gyro_yaw < self.yaw_rate)
+        self.report(stamp, warning or 'Motion sensors agree', state, data,
+                    DiagnosticStatus.WARN if warning else DiagnosticStatus.OK,
+                    constraint_candidate=constraint_candidate)
+
+    def report(self, stamp, message, state='unknown', data=None, level=DiagnosticStatus.STALE,
+               keep_hold=False, constraint_candidate=False):
+        if state != 'stationary' and not keep_hold:
+            self.stationary_since = None
+        if self.use_constraint:
+            if constraint_candidate:
+                t = stamp.sec + stamp.nanosec * 1e-9
+                if self.slip_stamp is None or not 0 <= t - self.slip_stamp <= self.max_frame_gap:
+                    self.slip_since = t
+                self.slip_stamp = t
+            else:
+                self.slip_since = self.slip_stamp = None
+        status = DiagnosticStatus(
+            name='Localization: Visual motion', hardware_id='mapping_bot',
+            level=level, message=message, values=[KeyValue(key='camera_state', value=state)],
+        )
+        for key, value in (data or {}).items():
+            status.values.append(KeyValue(key=key, value=f'{value:.6g}'))
+        if self.use_constraint:
+            status.values.append(KeyValue(key='forward_constraint',
+                                          value='zero' if self.constraint_confirmed() else 'wheel'))
+        diagnostics = DiagnosticArray(status=[status])
+        diagnostics.header.stamp = stamp
+        self.diagnostics.publish(diagnostics)
+
+
+def main():
+    cv2.setNumThreads(1)
+    rclpy.init()
+    node = VisualMotionMonitor()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

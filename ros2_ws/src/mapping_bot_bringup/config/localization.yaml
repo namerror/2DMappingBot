@@ -29,3 +29,24 @@ imu_slip_monitor:
     comparison_window_s: 0.35
     turn_threshold_rad_s: 0.07
     longitudinal_threshold_m_s: 0.08
+
+visual_motion_monitor:
+  ros__parameters:
+    # Defaults for the 640 x 480, 15 Hz simulated camera.
+    reference_age_s: 0.24
+    max_frame_gap_s: 0.27
+    stationary_hold_s: 0.20
+    stationary_flow_px_s: 1.0
+    moving_flow_px_s: 4.0
+    minimum_tracks: 12
+    minimum_occupied_cells: 3
+    # Match the encoder window center used by imu_slip_monitor.
+    wheel_twist_delay_s: 0.04
+    wheel_motion_m_s: 0.025
+    yaw_motion_rad_s: 0.05
+    camera_joint_motion_rad: 0.003
+    # Require stricter visual evidence for EKF corrections than for diagnostics.
+    constraint_flow_px_s: 0.40
+    constraint_hold_s: 0.20
+    constraint_max_age_s: 0.20
+    zero_forward_variance: 0.0004

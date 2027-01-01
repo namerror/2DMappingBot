@@ -2,6 +2,7 @@
 <robot name="mapping_bot" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:arg name="sim" default="false"/>
   <xacro:arg name="controllers_file" default=""/>
+  <xacro:arg name="fixed_camera" default="false"/>
   <xacro:arg name="left_encoder_counts_per_rev" default="256"/>
   <xacro:arg name="right_encoder_counts_per_rev" default="256"/>
   <xacro:property name="cad" value="${xacro.load_yaml('cad_geometry.yaml')}"/>
@@ -53,16 +54,18 @@
     </xacro:if>
   </xacro:macro>
 
-  <xacro:macro name="axis_joint" params="name parent axis limit:=0">
-    <joint name="${name}_joint" type="${'revolute' if limit else 'continuous'}">
+  <xacro:macro name="axis_joint" params="name parent axis limit:=0 locked:=false">
+    <joint name="${name}_joint" type="${'fixed' if locked else 'revolute' if limit else 'continuous'}">
       <parent link="${parent}"/>
       <child link="${name}_link"/>
       <origin xyz="${' '.join(str(n) for n in cad.joints[name])}"/>
-      <axis xyz="${axis}"/>
-      <xacro:if value="${limit}">
-        <limit lower="${-limit}" upper="${limit}" effort="0.15" velocity="2.0"/>
-      </xacro:if>
-      <dynamics damping="0.001"/>
+      <xacro:unless value="${locked}">
+        <axis xyz="${axis}"/>
+        <xacro:if value="${limit}">
+          <limit lower="${-limit}" upper="${limit}" effort="0.15" velocity="2.0"/>
+        </xacro:if>
+        <dynamics damping="0.001"/>
+      </xacro:unless>
     </joint>
   </xacro:macro>
 
@@ -88,12 +91,14 @@
     <xacro:mesh name="camera_yaw" color="mount"/>
     <xacro:box_body mass="0.026" x="0.037" y="0.025" z="0.028" xyz="0.004 0 0.011"/>
   </link>
-  <xacro:axis_joint name="camera_yaw" parent="base_link" axis="0 0 1" limit="${pi / 2}"/>
+  <xacro:axis_joint name="camera_yaw" parent="base_link" axis="0 0 1" limit="${pi / 2}"
+                    locked="$(arg fixed_camera)"/>
   <link name="camera_pitch_link">
     <xacro:mesh name="camera_pitch" color="mount"/>
     <xacro:box_body mass="0.016" x="0.016" y="0.034" z="0.024" xyz="0 0.018 0"/>
   </link>
-  <xacro:axis_joint name="camera_pitch" parent="camera_yaw_link" axis="0 1 0" limit="${pi / 4}"/>
+  <xacro:axis_joint name="camera_pitch" parent="camera_yaw_link" axis="0 1 0" limit="${pi / 4}"
+                    locked="$(arg fixed_camera)"/>
 
   <link name="camera_link"/>
   <joint name="camera_joint" type="fixed">
@@ -174,8 +179,10 @@
                        encoder_counts_per_rev="$(arg right_encoder_counts_per_rev)"/>
       <xacro:sim_joint name="caster_swivel"/>
       <xacro:sim_joint name="caster_wheel"/>
-      <xacro:sim_joint name="camera_yaw" command="position"/>
-      <xacro:sim_joint name="camera_pitch" command="position"/>
+      <xacro:unless value="$(arg fixed_camera)">
+        <xacro:sim_joint name="camera_yaw" command="position"/>
+        <xacro:sim_joint name="camera_pitch" command="position"/>
+      </xacro:unless>
     </ros2_control>
     <gazebo>
       <plugin filename="libgz_ros2_control-system.so" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
