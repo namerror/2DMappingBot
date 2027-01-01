@@ -15,7 +15,7 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    default_world = Path(get_package_share_directory('mapping_bot_bringup')) / 'worlds' / 'flat.sdf'
+    default_world = Path(get_package_share_directory('mapping_bot_bringup')) / 'worlds' / 'workshop.sdf'
     return LaunchDescription([
         DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),

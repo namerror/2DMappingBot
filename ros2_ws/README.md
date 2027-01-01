@@ -14,6 +14,10 @@ ros2 launch mapping_bot_bringup sim.launch.py
 
 If dependencies are missing, run `rosdep install --from-paths src --ignore-src -r -y --rosdistro jazzy` from the workspace before building. Pass `gui:=false rviz:=false` to disable both windows. On a machine without a display, prefix the launch command with `xvfb-run -a` so Gazebo can still render the camera.
 
+The default workshop has a 9 × 7 m floor, two openings into a receiving bay, and space to drive under the benches. The world keeps the internal name `flat` for the spawn service. To use the original open test floor with two camera targets, add `world_file:="$(ros2 pkg prefix --share mapping_bot_bringup)/worlds/flat.sdf"` to the launch command. Edit `src/mapping_bot_bringup/scripts/workshop.py` and rebuild to change the workshop layout.
+
+![Workshop from the robot camera at spawn](../docs/workshop-camera.png)
+
 In another terminal, source Jazzy and `ros2_ws/install/setup.bash`, then run stamped teleop with simulation time.
 
 ```bash
@@ -61,7 +65,7 @@ See the benchmark for the simulation tuning, thresholds, and how to repeat the [
 
 ## View and aim the camera in simulation
 
-RViz opens the **XIAO Sense Camera** panel with the live Gazebo feed from the lens on the pitch stage. The flat world has two visual targets to make changes in aim visible without adding collisions. The simulation of the Seeed XIAO ESP32-S3 Sense uses 640 × 480 RGB at 15 Hz of simulation time and an estimated 65° horizontal field of view. [Seeed camera documentation](https://wiki.seeedstudio.com/xiao_esp32s3_camera_usage/)
+RViz opens the **XIAO Sense Camera** panel with the live Gazebo feed from the lens on the pitch stage. The simulation of the Seeed XIAO ESP32-S3 Sense uses 640 × 480 RGB at 15 Hz of simulation time and an estimated 65° horizontal field of view. [Seeed camera documentation](https://wiki.seeedstudio.com/xiao_esp32s3_camera_usage/)
 
 The ROS bridge publishes frames on `/camera/image_raw` and simulated pinhole intrinsics on `/camera/camera_info`, both in `camera_optical_frame`.
 

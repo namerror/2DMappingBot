@@ -13,6 +13,13 @@ target_link_libraries(mapping_bot_wheel_encoders PRIVATE
 pluginlib_export_plugin_description_file(gz_ros2_control wheel_encoders.xml)
 install(TARGETS mapping_bot_wheel_encoders LIBRARY DESTINATION lib)
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_command(OUTPUT workshop.sdf
+  COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/scripts/workshop.py
+          ${CMAKE_CURRENT_BINARY_DIR}/workshop.sdf
+  DEPENDS scripts/workshop.py worlds/flat.sdf VERBATIM)
+add_custom_target(workshop ALL DEPENDS workshop.sdf)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/workshop.sdf DESTINATION share/${PROJECT_NAME}/worlds)
 install(DIRECTORY config launch worlds DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/imu_slip_monitor DESTINATION lib/${PROJECT_NAME})
 ament_package()
