@@ -29,6 +29,9 @@ Use the [Gazebo wheel odometry benchmark](../ros2_ws/experiments/wheel_odometry/
 - [ ] If forward slip still limits accuracy, compare drive wheel odometry with a dedicated spring-loaded passive tracking wheel. Consider two perpendicular tracking wheels plus the gyro if lateral motion also needs to be measured.
 - [ ] If reusing the rear caster, measure both wheel rotation and swivel angle. Account for the caster's offset from the drive axle, and test for scrub and delayed swivel during pivots and reversals.
 
+### Depth Camera
+- [ ] Start with Depth Anything v2 to do a depth estimation using purely camera images. 
+
 ### Localization validation
 
 - [ ] Repeat the benchmark maneuvers against independent physical ground truth such as an overhead camera. Compare wheels only, wheels plus gyro, and wheels plus gyro with landmark corrections. Measure heading error, peak path error, and final position error across drive patterns and floor conditions.
